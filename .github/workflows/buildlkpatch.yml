@@ -48,7 +48,11 @@ jobs:
           make package FINALPACKAGE=1
           mkdir -p out
           cp packages/*.deb out/
-          cp .theos/obj/arm64/LocketCKFix.dylib out/
+          cp .theos/_/Library/MobileSubstrate/DynamicLibraries/LocketCKFix.dylib out/
+          "$THEOS/toolchain/linux/iphone/bin/otool" -L out/LocketCKFix.dylib
+          "$THEOS/toolchain/linux/iphone/bin/lipo" -info out/LocketCKFix.dylib
+
+
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
