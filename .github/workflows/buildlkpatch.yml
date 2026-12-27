@@ -1,23 +1,53 @@
 name: Build LocketCKFix
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'locketfix/**'
+      - '.github/workflows/buildlkpatch.yml'
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    env:
+      THEOS: /home/runner/theos
+
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl git jq dpkg fakeroot \
+            perl rsync unzip xz-utils zstd \
+            libxml2-dev libssl-dev zlib1g-dev libtinfo6
+
       - name: Install Theos
         run: |
-          brew install ldid make
-          git clone --recursive https://github.com/theos/theos.git ~/theos
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+
+      - name: Install Linux iOS toolchain
+        run: |
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          URL=$(curl -fsSL https://api.github.com/repos/kabiroberai/swift-toolchain-linux/releases/latest \
+            | jq -r '.assets[] | select(.name | test("swift-.*-ubuntu.*\\.tar\\.xz$")) | .browser_download_url' \
+            | head -n 1)
+          curl -fsSL "$URL" -o /tmp/toolchain.tar.xz
+          tar -xf /tmp/toolchain.tar.xz -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+          rm /tmp/toolchain.tar.xz
+
+      - name: Install iOS SDK
+        run: |
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          mv /tmp/sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          rm -rf /tmp/sdks
 
       - name: Build .deb and .dylib
+        working-directory: locketfix
         run: |
-          cd locketfix
           make package FINALPACKAGE=1
           mkdir -p out
           cp packages/*.deb out/
@@ -27,4 +57,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LocketCKFix
-          path: out/*
+          path: locketfix/out/*
