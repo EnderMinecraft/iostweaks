@@ -1,0 +1,32 @@
+name: Build LocketCKFix
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          brew install ldid make
+          git clone --recursive https://github.com/theos/theos.git ~/theos
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+
+      - name: Build .deb and .dylib
+        run: |
+          cd locketfix
+          make package FINALPACKAGE=1
+          mkdir -p out
+          cp packages/*.deb out/
+          cp .theos/obj/arm64/LocketCKFix.dylib out/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocketCKFix
+          path: out/*

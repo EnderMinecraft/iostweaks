@@ -1,0 +1,9 @@
+Package: com.3nderdev.locketckfix
+Name: LocketCKFix
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Stubs CKContainer to prevent CloudKit SIGTRAP in LiveContainer.
+Maintainer: 3nderdev
+Author: 3nderdev
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
