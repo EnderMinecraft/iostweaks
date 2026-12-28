@@ -556,14 +556,16 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     return inst;
 }
 static const void *kLPCapEventKey = &kLPCapEventKey;
+static BOOL sUsingHWCaptureEvent = NO;
 
-- (void)installCaptureEventInteractionOnVC:(UIViewController *)vc {
-    if (!vc || !vc.view) return;
-    if (objc_getAssociatedObject(vc.view, kLPCapEventKey)) return;
+- (BOOL)installCaptureEventInteractionOnView:(UIView *)view {
+    if (!view) return NO;
+    if (objc_getAssociatedObject(view, kLPCapEventKey)) return YES;
     Class cls = objc_getClass("AVCaptureEventInteraction");
-    if (!cls) return;
+    if (!cls) return NO;
     SEL initSel = sel_registerName("initWithPrimaryEventHandler:secondaryEventHandler:");
-    if (![cls instancesRespondToSelector:initSel]) return;
+    SEL addSel = sel_registerName("addInteraction:");
+    if (![cls instancesRespondToSelector:initSel] || ![view respondsToSelector:addSel]) return NO;
 
     __weak LPVolumeObserver *weakSelf = self;
     void (^handleEvent)(id, BOOL) = ^(id ev, BOOL isUp) {
@@ -574,7 +576,6 @@ static const void *kLPCapEventKey = &kLPCapEventKey;
             NSNumber *p = [ev valueForKey:@"phase"];
             phase = p ? p.integerValue : 0;
         } @catch (NSException *e) { phase = 0; }
-        // AVCaptureEventPhaseBegan == 0
         if (phase != 0) return;
 
         NSTimeInterval now = NSDate.date.timeIntervalSince1970;
@@ -596,23 +597,63 @@ static const void *kLPCapEventKey = &kLPCapEventKey;
 
     typedef id (*InitFn)(id, SEL, id, id);
     id inst = [cls alloc];
-    SEL addSel = sel_registerName("addInteraction:");
     id interaction = ((InitFn)[cls instanceMethodForSelector:initSel])(inst, initSel, primary, secondary);
-    if (interaction && [vc.view respondsToSelector:addSel]) {
+    if (!interaction) return NO;
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        [vc.view performSelector:addSel withObject:interaction];
+    [view performSelector:addSel withObject:interaction];
 #pragma clang diagnostic pop
-        objc_setAssociatedObject(vc.view, kLPCapEventKey, interaction, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, kLPCapEventKey, interaction, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
+}
+
+- (void)installCaptureEventInteractionOnVC:(UIViewController *)vc {
+    if (!vc || !vc.view) return;
+    if ([self installCaptureEventInteractionOnView:vc.view]) {
+        sUsingHWCaptureEvent = YES;
+        // Tear down KVO fallback so UI slider drags NEVER trigger zoom/capture
+        if (self.observing) {
+            self.observing = NO;
+            @try { [[AVAudioSession sharedInstance] removeObserver:self forKeyPath:@"outputVolume"]; } @catch (NSException *e) {}
+            [[NSNotificationCenter defaultCenter] removeObserver:self name:@"AVSystemController_SystemVolumeDidChangeNotification" object:nil];
+        }
+        if (sHiddenVolumeView) {
+            [sHiddenVolumeView removeFromSuperview];
+            sHiddenVolumeView = nil;
+        }
     }
 }
 
 - (void)start {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *w = LTActiveWindow();
-        if (sCameraVC) {
-            [self installCaptureEventInteractionOnVC:sCameraVC];
+        BOOL attachedHW = NO;
+        if (w.rootViewController) {
+            if ([self installCaptureEventInteractionOnView:w.rootViewController.view]) {
+                attachedHW = YES;
+            }
         }
+        if (sCameraVC) {
+            if ([self installCaptureEventInteractionOnView:sCameraVC.view]) {
+                attachedHW = YES;
+            }
+        }
+        if (attachedHW) {
+            sUsingHWCaptureEvent = YES;
+            if (self.observing) {
+                self.observing = NO;
+                @try { [[AVAudioSession sharedInstance] removeObserver:self forKeyPath:@"outputVolume"]; } @catch (NSException *e) {}
+                [[NSNotificationCenter defaultCenter] removeObserver:self name:@"AVSystemController_SystemVolumeDidChangeNotification" object:nil];
+            }
+            if (sHiddenVolumeView) {
+                [sHiddenVolumeView removeFromSuperview];
+                sHiddenVolumeView = nil;
+            }
+            return;
+        }
+
+        // KVO fallback only when AVCaptureEventInteraction is unavailable
         if (!sHiddenVolumeView) {
             sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
             sHiddenVolumeView.alpha = 0.01;
@@ -623,7 +664,6 @@ static const void *kLPCapEventKey = &kLPCapEventKey;
         if (w && sHiddenVolumeView.superview != w) {
             [w addSubview:sHiddenVolumeView];
         }
-        // Do NOT overwrite Locket's AVAudioSession category (PlayAndRecord/Record)
         AVAudioSession *sess = [AVAudioSession sharedInstance];
         float current = sess.outputVolume;
         if (current <= 0.01f || current >= 0.99f) {
