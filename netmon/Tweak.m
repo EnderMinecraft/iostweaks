@@ -39,11 +39,66 @@ static void (^WrapCompletion(NSURLRequest *req, void (^orig)(NSData *, NSURLResp
             } else {
                 NetLogLine([NSString stringWithFormat:@"HTTP %ld %@ %@", (long)code, method, url]);
             }
-        } else {
-            NetLogLine([NSString stringWithFormat:@"DONE %@ %@", method, url]);
         }
         if (orig) orig(data, resp, err);
     };
+}
+
+// --- Delegate class hooking for status code & NSError ---
+static NSMutableSet *gHookedClasses = nil;
+static NSMutableDictionary *gOrigComplete = nil;
+static NSMutableDictionary *gOrigReceiveResp = nil;
+
+static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
+    NSString *url = task.originalRequest.URL.absoluteString ?: task.currentRequest.URL.absoluteString ?: @"(nil)";
+    NSString *method = task.originalRequest.HTTPMethod ?: @"?";
+    NSInteger code = 0;
+    if ([task.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        code = ((NSHTTPURLResponse *)task.response).statusCode;
+    }
+    if (error) {
+        NetLogLine([NSString stringWithFormat:@"DELEGATE FAIL HTTP %ld %@ %@ -> %@ (%ld): %@ | userInfo=%@",
+                    (long)code, method, url, error.domain, (long)error.code, error.localizedDescription, error.userInfo]);
+    } else if (code > 0) {
+        NetLogLine([NSString stringWithFormat:@"DELEGATE HTTP %ld %@ %@", (long)code, method, url]);
+    }
+
+    NSString *key = NSStringFromClass([self class]);
+    IMP orig = (IMP)[gOrigComplete[key] pointerValue];
+    if (orig) {
+        typedef void (*Fn)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *);
+        ((Fn)orig)(self, _cmd, session, task, error);
+    }
+}
+
+static void HookDelegateClass(id delegate) {
+    if (!delegate) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gHookedClasses = [NSMutableSet new];
+        gOrigComplete = [NSMutableDictionary new];
+        gOrigReceiveResp = [NSMutableDictionary new];
+    });
+    @synchronized (gHookedClasses) {
+        Class cls = [delegate class];
+        NSString *name = NSStringFromClass(cls);
+        if ([gHookedClasses containsObject:name]) return;
+        [gHookedClasses addObject:name];
+
+        SEL sel = @selector(URLSession:task:didCompleteWithError:);
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            IMP orig = method_setImplementation(m, (IMP)hook_didComplete);
+            gOrigComplete[name] = [NSValue valueWithPointer:orig];
+        }
+    }
+}
+
+static IMP orig_sessionWithConfigDel = NULL;
+static NSURLSession *hook_sessionWithConfigDel(id self, SEL _cmd, NSURLSessionConfiguration *cfg, id delegate, NSOperationQueue *queue) {
+    HookDelegateClass(delegate);
+    typedef NSURLSession *(*Fn)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *);
+    return ((Fn)orig_sessionWithConfigDel)(self, _cmd, cfg, delegate, queue);
 }
 
 static IMP orig_dataTaskWithReqComp = NULL;
@@ -59,36 +114,24 @@ static NSURLSessionDataTask *hook_dataTaskWithReq(id self, SEL _cmd, NSURLReques
     return ((Fn)orig_dataTaskWithReq)(self, _cmd, req);
 }
 
-static IMP orig_uploadDataComp = NULL;
-static NSURLSessionUploadTask *hook_uploadDataComp(id self, SEL _cmd, NSURLRequest *req, NSData *bodyData, void (^completion)(NSData *, NSURLResponse *, NSError *)) {
-    typedef NSURLSessionUploadTask *(*Fn)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *));
-    NetLogLine([NSString stringWithFormat:@"UPLOAD(data,%luB) %@ %@", (unsigned long)bodyData.length, req.HTTPMethod ?: @"POST", req.URL.absoluteString ?: @"(nil)"]);
-    return ((Fn)orig_uploadDataComp)(self, _cmd, req, bodyData, WrapCompletion(req, completion));
-}
-
-static IMP orig_uploadFileComp = NULL;
-static NSURLSessionUploadTask *hook_uploadFileComp(id self, SEL _cmd, NSURLRequest *req, NSURL *fileURL, void (^completion)(NSData *, NSURLResponse *, NSError *)) {
-    typedef NSURLSessionUploadTask *(*Fn)(id, SEL, NSURLRequest *, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *));
-    NetLogLine([NSString stringWithFormat:@"UPLOAD(file,%@) %@ %@", fileURL.lastPathComponent, req.HTTPMethod ?: @"POST", req.URL.absoluteString ?: @"(nil)"]);
-    return ((Fn)orig_uploadFileComp)(self, _cmd, req, fileURL, WrapCompletion(req, completion));
-}
-
-static IMP orig_uploadData = NULL;
-static NSURLSessionUploadTask *hook_uploadData(id self, SEL _cmd, NSURLRequest *req, NSData *bodyData) {
-    typedef NSURLSessionUploadTask *(*Fn)(id, SEL, NSURLRequest *, NSData *);
-    NetLogLine([NSString stringWithFormat:@"UPLOAD(delegate,data,%luB) %@ %@", (unsigned long)bodyData.length, req.HTTPMethod ?: @"POST", req.URL.absoluteString ?: @"(nil)"]);
-    return ((Fn)orig_uploadData)(self, _cmd, req, bodyData);
-}
-
 static IMP orig_uploadFile = NULL;
 static NSURLSessionUploadTask *hook_uploadFile(id self, SEL _cmd, NSURLRequest *req, NSURL *fileURL) {
     typedef NSURLSessionUploadTask *(*Fn)(id, SEL, NSURLRequest *, NSURL *);
-    NetLogLine([NSString stringWithFormat:@"UPLOAD(delegate,file,%@) %@ %@", fileURL.lastPathComponent, req.HTTPMethod ?: @"POST", req.URL.absoluteString ?: @"(nil)"]);
+    BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:fileURL.path];
+    unsigned long long size = exists ? [[[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil] fileSize] : 0;
+    NetLogLine([NSString stringWithFormat:@"UPLOAD(delegate,file,%@,exists=%d,size=%llu) %@ %@",
+                fileURL.lastPathComponent, exists, size, req.HTTPMethod ?: @"POST", req.URL.absoluteString ?: @"(nil)"]);
     return ((Fn)orig_uploadFile)(self, _cmd, req, fileURL);
 }
 
-static void Swizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+static void SwizzleInstance(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    *origOut = method_setImplementation(m, newImp);
+}
+
+static void SwizzleClass(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+    Method m = class_getClassMethod(cls, sel);
     if (!m) return;
     *origOut = method_setImplementation(m, newImp);
 }
@@ -97,11 +140,9 @@ __attribute__((constructor))
 static void NetLogInit(void) {
     Class cls = objc_getClass("NSURLSession");
     if (!cls) return;
-    Swizzle(cls, @selector(dataTaskWithRequest:completionHandler:), (IMP)hook_dataTaskWithReqComp, &orig_dataTaskWithReqComp);
-    Swizzle(cls, @selector(dataTaskWithRequest:), (IMP)hook_dataTaskWithReq, &orig_dataTaskWithReq);
-    Swizzle(cls, @selector(uploadTaskWithRequest:fromData:completionHandler:), (IMP)hook_uploadDataComp, &orig_uploadDataComp);
-    Swizzle(cls, @selector(uploadTaskWithRequest:fromFile:completionHandler:), (IMP)hook_uploadFileComp, &orig_uploadFileComp);
-    Swizzle(cls, @selector(uploadTaskWithRequest:fromData:), (IMP)hook_uploadData, &orig_uploadData);
-    Swizzle(cls, @selector(uploadTaskWithRequest:fromFile:), (IMP)hook_uploadFile, &orig_uploadFile);
-    NetLogLine(@"--- NetLog loaded ---");
+    SwizzleClass(cls, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)hook_sessionWithConfigDel, &orig_sessionWithConfigDel);
+    SwizzleInstance(cls, @selector(dataTaskWithRequest:completionHandler:), (IMP)hook_dataTaskWithReqComp, &orig_dataTaskWithReqComp);
+    SwizzleInstance(cls, @selector(dataTaskWithRequest:), (IMP)hook_dataTaskWithReq, &orig_dataTaskWithReq);
+    SwizzleInstance(cls, @selector(uploadTaskWithRequest:fromFile:), (IMP)hook_uploadFile, &orig_uploadFile);
+    NetLogLine(@"--- NetLog v3 loaded ---");
 }
