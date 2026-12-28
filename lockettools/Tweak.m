@@ -163,6 +163,52 @@ static void SwizzleClass(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     if (origOut) *origOut = prev;
 }
 
+static const void *kLTOrigBgKey = &kLTOrigBgKey;
+static BOOL LTIsDarkOpaqueColor(UIColor *color) {
+    if (!color) return NO;
+    UIColor *resolved = color;
+    if (@available(iOS 13.0, *)) {
+        UITraitCollection *dark = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark];
+        resolved = [color resolvedColorWithTraitCollection:dark];
+    }
+    CGFloat w = 0, r = 0, g = 0, b = 0, a = 0;
+    if ([resolved getRed:&r green:&g blue:&b alpha:&a]) {
+        return a > 0.85 && r < 0.22 && g < 0.22 && b < 0.22;
+    }
+    if ([resolved getWhite:&w alpha:&a]) {
+        return a > 0.85 && w < 0.22;
+    }
+    return NO;
+}
+static void LTApplyOLEDToViewTree(UIView *v, BOOL enable, NSInteger depth) {
+    if (!v || depth > 8) return;
+    BOOL isControlOrMedia = [v isKindOfClass:[UIControl class]] ||
+                            [v isKindOfClass:[UILabel class]] ||
+                            [v isKindOfClass:[UIImageView class]] ||
+                            [v isKindOfClass:[UITextView class]] ||
+                            [v isKindOfClass:[UITextField class]] ||
+                            [v.layer isKindOfClass:[AVCaptureVideoPreviewLayer class]];
+    if (!isControlOrMedia) {
+        if (enable) {
+            UIColor *bg = v.backgroundColor;
+            if (bg && ![bg isEqual:[UIColor blackColor]] && LTIsDarkOpaqueColor(bg)) {
+                if (!objc_getAssociatedObject(v, kLTOrigBgKey)) {
+                    objc_setAssociatedObject(v, kLTOrigBgKey, bg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                v.backgroundColor = [UIColor blackColor];
+            }
+        } else {
+            UIColor *orig = objc_getAssociatedObject(v, kLTOrigBgKey);
+            if (orig) {
+                v.backgroundColor = orig;
+                objc_setAssociatedObject(v, kLTOrigBgKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        }
+    }
+    for (UIView *sub in v.subviews) {
+        LTApplyOLEDToViewTree(sub, enable, depth + 1);
+    }
+}
 static void LTApplyWindowAppearance(UIWindow *w) {
     if (!w) return;
     if (LTPref(kPrefPureBlackOLED, NO)) {
@@ -171,11 +217,8 @@ static void LTApplyWindowAppearance(UIWindow *w) {
             w.backgroundColor = [UIColor blackColor];
             UIViewController *vc = w.rootViewController;
             while (vc) {
-                if (vc.view.backgroundColor) {
-                    CGFloat white = 0, alpha = 0;
-                    if ([vc.view.backgroundColor getWhite:&white alpha:&alpha] && alpha > 0.9 && white < 0.22) {
-                        vc.view.backgroundColor = [UIColor blackColor];
-                    }
+                if (vc.isViewLoaded) {
+                    LTApplyOLEDToViewTree(vc.view, YES, 0);
                 }
                 vc = vc.presentedViewController;
             }
@@ -184,6 +227,13 @@ static void LTApplyWindowAppearance(UIWindow *w) {
         w.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
         if (w.windowLevel == UIWindowLevelNormal) {
             w.backgroundColor = nil;
+            UIViewController *vc = w.rootViewController;
+            while (vc) {
+                if (vc.isViewLoaded) {
+                    LTApplyOLEDToViewTree(vc.view, NO, 0);
+                }
+                vc = vc.presentedViewController;
+            }
         }
     }
     NSInteger idx = LTIntPref(kPrefAccentIdx, 0);
@@ -1585,9 +1635,11 @@ static void LTArchiveCellSnapshot(UICollectionViewCell *cell, UIImageView *expli
     if (iv.image.size.width < 120 || iv.image.size.height < 120) return;
 
     UILabel *nameLbl = LPIvarObject(cell, "nameLabel");
-    NSString *author = ([nameLbl isKindOfClass:[UILabel class]] && nameLbl.text.length)
+    NSString *rawAuthor = ([nameLbl isKindOfClass:[UILabel class]] && nameLbl.text.length)
         ? nameLbl.text
-        : (LTFindAuthorTextInView(cell.contentView ?: cell) ?: @"Friend");
+        : LTFindAuthorTextInView(cell.contentView ?: cell);
+    NSString *author = [rawAuthor stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (author.length == 0) return; // wait until nameLabel/author text is populated so we don't bucket everything under "Friend"
     NSString *caption = LTFindCaptionTextInView(cell.contentView ?: cell, author);
 
     NSString *mid = LPIvarObject(cell, "md5") ?: LPIvarObject(cell, "id");
@@ -1643,7 +1695,7 @@ static void LTScanVisibleHistoryCells(void) {
         if ([v isKindOfClass:[UICollectionViewCell class]]) {
             NSString *cls = NSStringFromClass([v class]);
             if ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
-                [cls containsString:@"Timeline"] || LTFindLargestPhotoView(((UICollectionViewCell *)v).contentView) != nil) {
+                [cls containsString:@"Timeline"]) {
                 LPHandleHistoryCell((UICollectionViewCell *)v);
             }
         }
@@ -1657,24 +1709,28 @@ static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
     if (!image || image.size.width < 120 || image.size.height < 120) return;
 
     // Auto-save Locket captures from CameraViewController's capturedImageView / capturedOriginalImageView
-    if (LTPref(kPrefAutoSave, NO) && sCameraVC && image.size.width >= 300 && image.size.height >= 300) {
-        id capIV = LPIvarObject(sCameraVC, "capturedImageView");
-        id origIV = LPIvarObject(sCameraVC, "capturedOriginalImageView");
-        if (self == capIV || self == origIV) {
-            NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
-                ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
-            CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
-            NSData *jpg = UIImageJPEGRepresentation(image, q);
-            if (jpg.length) {
-                NSUInteger sampleLen = MIN(jpg.length, (NSUInteger)64);
-                NSData *head = [jpg subdataWithRange:NSMakeRange(0, sampleLen)];
-                NSUInteger h = head.hash ^ jpg.length;
-                if (h != gLastSavedHash) {
-                    gLastSavedHash = h;
-                    LTSaveDataToPhotos(jpg);
+    if (LTPref(kPrefAutoSave, NO) && image.size.width >= 300 && image.size.height >= 300) {
+        UIViewController *camVC = sCameraVC ?: LTFindCameraVC(LTActiveWindow().rootViewController);
+        if (camVC) {
+            id capIV = LPIvarObject(camVC, "capturedImageView");
+            id origIV = LPIvarObject(camVC, "capturedOriginalImageView");
+            if (self == capIV || self == origIV) {
+                NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
+                    ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
+                CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
+                NSData *jpg = UIImageJPEGRepresentation(image, q);
+                if (jpg.length) {
+                    NSUInteger sampleLen = MIN(jpg.length, (NSUInteger)64);
+                    NSData *head = [jpg subdataWithRange:NSMakeRange(0, sampleLen)];
+                    NSUInteger h = head.hash ^ jpg.length;
+                    if (h != gLastSavedHash) {
+                        gLastSavedHash = h;
+                        LTSaveDataToPhotos(jpg);
+                        LPShowBanner(@"Auto-saved photo", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
+                    }
                 }
+                return;
             }
-            return;
         }
     }
     UIView *p = self.superview;
@@ -1683,9 +1739,13 @@ static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
         if ([p isKindOfClass:[UICollectionViewCell class]]) {
             NSString *cls = NSStringFromClass([p class]);
             if ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
-                [cls containsString:@"Timeline"] || [cls containsString:@"Feed"] ||
-                [cls containsString:@"PhotoCell"]) {
-                LTArchiveCellSnapshot((UICollectionViewCell *)p, self);
+                [cls containsString:@"Timeline"]) {
+                UICollectionViewCell *hc = (UICollectionViewCell *)p;
+                __weak UICollectionViewCell *whc = hc;
+                __weak UIImageView *wiv = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (whc && wiv) LTArchiveCellSnapshot(whc, wiv);
+                });
             }
             break;
         }
