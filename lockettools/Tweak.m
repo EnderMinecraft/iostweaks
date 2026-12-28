@@ -368,12 +368,64 @@ static void hook_setNotifBody(id self, SEL _cmd, NSString *body) {
 // 4. Camera helpers: one-shot back cam, mirror fix, torch, grid, level, auto-save, volume
 // ------------------------------------------------------------
 static __weak UIViewController *sCameraVC = nil;
+static __weak AVCaptureSession *sActiveSession = nil;
 static MPVolumeView *sHiddenVolumeView = nil;
 static float sLastOutputVolume = -1.0f;
 static BOOL sResettingVolume = NO;
+static NSTimeInterval sLastVolumeTriggerTime = 0;
 static NSTimeInterval sLastFailureBannerTime = 0;
+static NSInteger gBackCamRetryCount = 0;
 
 static BOOL gBackCamOneShotDone = NO;
+
+static BOOL LTFiredViewOrControl(UIView *v) {
+    if (!v || v.hidden || v.alpha < 0.05) return NO;
+    if ([v isKindOfClass:[UIControl class]]) {
+        [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return YES;
+    }
+    // Check subviews for a UIControl first
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:v];
+    while (q.count > 0) {
+        UIView *cur = q.firstObject;
+        [q removeObjectAtIndex:0];
+        if (cur != v && [cur isKindOfClass:[UIControl class]] && cur.userInteractionEnabled && !cur.hidden) {
+            [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
+        }
+        // Check tap gesture recognizers via KVC _targets
+        for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
+            if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
+                @try {
+                    NSArray *targets = [gr valueForKey:@"_targets"];
+                    for (id pair in targets) {
+                        id target = [pair valueForKey:@"_target"];
+                        SEL action = NSSelectorFromString([[pair description] componentsSeparatedByString:@"action="].lastObject ?: @"");
+                        if (target && action && [target respondsToSelector:action]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                            [target performSelector:action withObject:gr];
+#pragma clang diagnostic pop
+                            return YES;
+                        }
+                    }
+                } @catch (NSException *e) {}
+            }
+        }
+        [q addObjectsFromArray:cur.subviews];
+    }
+    return NO;
+}
+
+static UISlider *LTFindSliderRecursively(UIView *root) {
+    if (!root) return nil;
+    if ([root isKindOfClass:[UISlider class]]) return (UISlider *)root;
+    for (UIView *sub in root.subviews) {
+        UISlider *s = LTFindSliderRecursively(sub);
+        if (s) return s;
+    }
+    return nil;
+}
 
 static UIView *LTFindShutterInView(UIView *root, CGFloat winW, CGFloat winH, NSInteger *checkedOut) {
     if (!root || root.hidden || root.alpha < 0.05) return nil;
@@ -462,6 +514,19 @@ static AVCaptureDevice *LTFindActiveBackCamera(void) {
         ?: [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
 }
 
+static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
+    AVCaptureSession *sess = sActiveSession;
+    if (sess) {
+        for (AVCaptureInput *inp in sess.inputs) {
+            if ([inp isKindOfClass:[AVCaptureDeviceInput class]]) {
+                AVCaptureDevice *d = ((AVCaptureDeviceInput *)inp).device;
+                if ([d hasMediaType:AVMediaTypeVideo]) return d;
+            }
+        }
+    }
+    return LTFindActiveBackCamera();
+}
+
 @interface LPVolumeObserver : NSObject
 @property (nonatomic, assign) BOOL observing;
 + (instancetype)shared;
@@ -479,19 +544,16 @@ static AVCaptureDevice *LTFindActiveBackCamera(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *w = LTActiveWindow();
         if (!sHiddenVolumeView) {
-            sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
+            sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-1000, -1000, 100, 100)];
             sHiddenVolumeView.alpha = 0.01;
+            sHiddenVolumeView.hidden = NO;
             sHiddenVolumeView.clipsToBounds = YES;
         }
         if (w && sHiddenVolumeView.superview != w) {
             [w addSubview:sHiddenVolumeView];
         }
+        // Do NOT overwrite Locket's AVAudioSession category (PlayAndRecord/Record)
         AVAudioSession *sess = [AVAudioSession sharedInstance];
-        [sess setCategory:AVAudioSessionCategoryAmbient
-              withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                    error:nil];
-        [sess setActive:YES error:nil];
-
         float current = sess.outputVolume;
         if (current <= 0.01f || current >= 0.99f) {
             [self resetVolumeSliderTo:0.5f];
@@ -503,49 +565,56 @@ static AVCaptureDevice *LTFindActiveBackCamera(void) {
         if (!self.observing) {
             self.observing = YES;
             [sess addObserver:self forKeyPath:@"outputVolume" options:(NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld) context:NULL];
+            [[NSNotificationCenter defaultCenter] addObserver:self
+                                                     selector:@selector(handleSystemVolumeNotification:)
+                                                         name:@"AVSystemController_SystemVolumeDidChangeNotification"
+                                                       object:nil];
         }
     });
 }
 - (void)resetVolumeSliderTo:(float)target {
     if (!sHiddenVolumeView) return;
-    for (UIView *sub in sHiddenVolumeView.subviews) {
-        if ([sub isKindOfClass:[UISlider class]]) {
-            sResettingVolume = YES;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                ((UISlider *)sub).value = target;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    sResettingVolume = NO;
-                });
-            });
-            break;
-        }
-    }
+    UISlider *slider = LTFindSliderRecursively(sHiddenVolumeView);
+    if (!slider) return;
+    sResettingVolume = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [slider setValue:target animated:NO];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            sResettingVolume = NO;
+        });
+    });
 }
 - (void)triggerCapture {
     UIWindow *w = LTActiveWindow();
     if (!w) return;
     UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
-    id target = nil;
+    BOOL fired = NO;
     if (cam) {
-        target = LPIvarObject(cam, "captureButton") ?: LPIvarObject(cam, "primaryCameraButton");
+        NSArray<NSString *> *ivarNames = @[@"captureButton", @"primaryCameraButton", @"captureButtonContainer"];
+        for (NSString *ivn in ivarNames) {
+            id obj = LPIvarObject(cam, ivn.UTF8String);
+            if ([obj isKindOfClass:[UIView class]] && LTFiredViewOrControl((UIView *)obj)) {
+                fired = YES;
+                break;
+            }
+        }
     }
-    NSInteger checked = 0;
-    if (![target isKindOfClass:[UIView class]]) {
-        target = LTFindShutterInView(w, w.bounds.size.width, w.bounds.size.height, &checked);
+    if (!fired) {
+        NSInteger checked = 0;
+        UIView *found = LTFindShutterInView(w, w.bounds.size.width, w.bounds.size.height, &checked);
+        if (found) fired = LTFiredViewOrControl(found);
+        if (!fired) {
+            LPShowBanner([NSString stringWithFormat:@"Shutter not found (%ld controls checked)", (long)checked], nil);
+            return;
+        }
     }
-    if ([target isKindOfClass:[UIControl class]]) {
-        [(UIControl *)target sendActionsForControlEvents:UIControlEventTouchUpInside];
-        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
-    } else if ([target isKindOfClass:[UIView class]]) {
-        LPShowBanner(@"Shutter uses tap gesture view, not UIControl", nil);
-    } else {
-        LPShowBanner([NSString stringWithFormat:@"Shutter not found (%ld controls checked)", (long)checked], nil);
-    }
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
 }
 - (void)adjustZoomDelta:(float)delta {
-    AVCaptureDevice *dev = LTFindActiveBackCamera();
+    AVCaptureDevice *dev = LTFindActiveCaptureDevice();
     if (!dev) return;
-    if ([dev lockForConfiguration:nil]) {
+    NSError *err = nil;
+    if ([dev lockForConfiguration:&err]) {
         CGFloat minZ = dev.minAvailableVideoZoomFactor;
         CGFloat maxZ = MIN(dev.maxAvailableVideoZoomFactor, 8.0);
         CGFloat nextZ = MAX(minZ, MIN(maxZ, dev.videoZoomFactor + delta));
@@ -553,26 +622,47 @@ static AVCaptureDevice *LTFindActiveBackCamera(void) {
         [dev unlockForConfiguration];
     }
 }
-- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
-    if (![keyPath isEqualToString:@"outputVolume"] || sResettingVolume) return;
+- (void)handleVolumeDelta:(float)diff oldVol:(float)oldVol {
+    if (sResettingVolume) return;
     LPVolumeMode mode = [LPConfig shared].volumeMode;
     if (mode == LPVolumeModeOff) return;
 
-    float newVol = [change[NSKeyValueChangeNewKey] floatValue];
-    float oldVol = change[NSKeyValueChangeOldKey] ? [change[NSKeyValueChangeOldKey] floatValue] : sLastOutputVolume;
-    float diff = newVol - oldVol;
-    if (fabsf(diff) < 0.001f) return;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - sLastVolumeTriggerTime < 0.22) return;
+    sLastVolumeTriggerTime = now;
 
     if (mode == LPVolumeModeCapture) {
         [self triggerCapture];
     } else if (mode == LPVolumeModeZoom) {
         float step = [LPConfig shared].volumeZoomStep;
-        [self adjustZoomDelta:(diff > 0 ? step : -step)];
+        [self adjustZoomDelta:(diff >= 0 ? step : -step)];
     }
 
     float baseline = (oldVol > 0.08f && oldVol < 0.92f) ? oldVol : 0.5f;
     sLastOutputVolume = baseline;
     [self resetVolumeSliderTo:baseline];
+}
+- (void)handleSystemVolumeNotification:(NSNotification *)n {
+    if (sResettingVolume) return;
+    NSDictionary *info = n.userInfo;
+    NSString *reason = info[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
+    if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
+    NSNumber *volNum = info[@"AVSystemController_AudioVolumeNotificationParameter"];
+    if (!volNum) return;
+    float newVol = volNum.floatValue;
+    float oldVol = sLastOutputVolume >= 0 ? sLastOutputVolume : 0.5f;
+    float diff = newVol - oldVol;
+    if (fabsf(diff) < 0.0001f) diff = (newVol <= 0.01f) ? -0.05f : 0.05f;
+    [self handleVolumeDelta:diff oldVol:oldVol];
+}
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (![keyPath isEqualToString:@"outputVolume"] || sResettingVolume) return;
+    float newVol = [change[NSKeyValueChangeNewKey] floatValue];
+    id oldObj = change[NSKeyValueChangeOldKey];
+    float oldVol = ([oldObj isKindOfClass:[NSNumber class]]) ? [oldObj floatValue] : sLastOutputVolume;
+    float diff = newVol - oldVol;
+    if (fabsf(diff) < 0.001f) return;
+    [self handleVolumeDelta:diff oldVol:oldVol];
 }
 @end
 
@@ -591,30 +681,81 @@ static void LTApplyTorch(BOOL enable) {
     });
 }
 
-// Back camera switch via app's own flip button so internal front/back state stays in sync
+// Back camera switch via exact flipCameraButton ivar (fallback: label scan) with retry
 static void LTAttemptInitialBackCamFlip(AVCaptureSession *session) {
     if (!LTPref(kPrefBackCam, NO) || gBackCamOneShotDone) return;
     BOOL isFront = NO;
+    BOOL hasVideo = NO;
     for (AVCaptureInput *inp in session.inputs) {
         if ([inp isKindOfClass:[AVCaptureDeviceInput class]]) {
             AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)inp;
-            if (di.device.position == AVCaptureDevicePositionFront) {
-                isFront = YES;
-                break;
+            if ([di.device hasMediaType:AVMediaTypeVideo]) {
+                hasVideo = YES;
+                if (di.device.position == AVCaptureDevicePositionFront) {
+                    isFront = YES;
+                    break;
+                }
             }
         }
     }
-    if (!isFront) {
+    if (hasVideo && !isFront) {
         gBackCamOneShotDone = YES;
         return;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (gBackCamOneShotDone) return;
+    if (gBackCamRetryCount >= 6) return;
+    gBackCamRetryCount++;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gBackCamOneShotDone || !LTPref(kPrefBackCam, NO)) return;
         UIWindow *w = LTActiveWindow();
-        UIControl *flipBtn = LTFindFlipCameraButtonInView(w);
-        if (flipBtn) {
+        UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
+        id flipObj = cam ? LPIvarObject(cam, "flipCameraButton") : nil;
+        BOOL fired = NO;
+        if ([flipObj isKindOfClass:[UIView class]]) {
+            fired = LTFiredViewOrControl((UIView *)flipObj);
+        }
+        if (!fired) {
+            UIControl *flipBtn = LTFindFlipCameraButtonInView(w);
+            if (flipBtn) {
+                [flipBtn sendActionsForControlEvents:UIControlEventTouchUpInside];
+                fired = YES;
+            }
+        }
+        if (fired) {
             gBackCamOneShotDone = YES;
-            [flipBtn sendActionsForControlEvents:UIControlEventTouchUpInside];
+        } else if (gBackCamRetryCount < 6) {
+            LTAttemptInitialBackCamFlip(sActiveSession ?: session);
+        } else {
+            // Final fallback: swap active front AVCaptureDeviceInput directly to back wide-angle camera
+            AVCaptureSession *targetSess = sActiveSession ?: session;
+            if (targetSess) {
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                    AVCaptureDeviceInput *frontInput = nil;
+                    for (AVCaptureInput *inp in targetSess.inputs) {
+                        if ([inp isKindOfClass:[AVCaptureDeviceInput class]]) {
+                            AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)inp;
+                            if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionFront) {
+                                frontInput = di;
+                                break;
+                            }
+                        }
+                    }
+                    AVCaptureDevice *backDev = LTFindActiveBackCamera();
+                    if (!frontInput || !backDev || backDev.position != AVCaptureDevicePositionBack) return;
+                    NSError *err = nil;
+                    AVCaptureDeviceInput *backInput = [AVCaptureDeviceInput deviceInputWithDevice:backDev error:&err];
+                    if (!backInput || err) return;
+                    [targetSess beginConfiguration];
+                    [targetSess removeInput:frontInput];
+                    if ([targetSess canAddInput:backInput]) {
+                        [targetSess addInput:backInput];
+                        gBackCamOneShotDone = YES;
+                    } else {
+                        [targetSess addInput:frontInput];
+                    }
+                    [targetSess commitConfiguration];
+                });
+            }
         }
     });
 }
@@ -639,6 +780,7 @@ static void hook_setVideoMirrored(AVCaptureConnection *self, SEL _cmd, BOOL mirr
 
 static IMP orig_startRunning = NULL;
 static void hook_startRunning(AVCaptureSession *self, SEL _cmd) {
+    sActiveSession = self;
     typedef void (*Fn)(id, SEL);
     ((Fn)orig_startRunning)(self, _cmd);
     LTAttemptInitialBackCamFlip(self);
@@ -915,25 +1057,62 @@ static NSString *LTContentIDForImage(UIImage *img) {
     return [NSString stringWithFormat:@"img_%lu_%lu", (unsigned long)png.length, (unsigned long)slice.hash];
 }
 
-static UIButton *LTFindReactionButtonInView(UIView *root) {
-    if (!root) return nil;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
-    while (queue.count > 0) {
-        UIView *v = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        if (v.hidden || v.alpha < 0.05) continue;
-        if ([v isKindOfClass:[UIButton class]]) {
-            UIButton *b = (UIButton *)v;
-            NSString *label = (b.accessibilityLabel ?: @"").lowercaseString;
-            NSString *title = ([b titleForState:UIControlStateNormal] ?: @"").lowercaseString;
-            if ([label containsString:@"heart"] || [label containsString:@"like"] || [label containsString:@"react"] ||
-                [title containsString:@"❤"] || [title containsString:@"♡"]) {
-                return b;
-            }
-        }
-        [queue addObjectsFromArray:v.subviews];
+static BOOL LTTriggerHeartReaction(UIView *cellRoot) {
+    // 1. Prefer HistoryViewController's reactionQuickPickerView ivar (where EmojiReactionButton lives)
+    NSMutableArray<UIView *> *searchRoots = [NSMutableArray array];
+    UIViewController *vc = LTOwningVC(cellRoot);
+    while (vc) {
+        id picker = LPIvarObject(vc, "reactionQuickPickerView");
+        if ([picker isKindOfClass:[UIView class]]) [searchRoots addObject:(UIView *)picker];
+        vc = vc.parentViewController;
     }
-    return nil;
+    UIWindow *win = LTActiveWindow();
+    if (win) [searchRoots addObject:win];
+    if (cellRoot) [searchRoots addObject:cellRoot];
+
+    UIView *firstEmojiBtn = nil;
+    for (UIView *root in searchRoots) {
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
+        while (q.count > 0) {
+            UIView *v = q.firstObject;
+            [q removeObjectAtIndex:0];
+            if (v.hidden || v.alpha < 0.05) continue;
+
+            NSString *cls = NSStringFromClass([v class]);
+            NSString *label = (v.accessibilityLabel ?: @"").lowercaseString;
+            NSString *title = ([v isKindOfClass:[UIButton class]] ? ([(UIButton *)v titleForState:UIControlStateNormal] ?: @"") : @"").lowercaseString;
+
+            if ([cls containsString:@"EmojiReactionButton"] || [cls containsString:@"ReactionsQuickPickerView"]) {
+                if ([cls containsString:@"EmojiReactionButton"]) {
+                    if (!firstEmojiBtn) firstEmojiBtn = v;
+                    if ([label containsString:@"heart"] || [label containsString:@"love"] ||
+                        [label containsString:@"❤"] || [label containsString:@"💕"] ||
+                        [title containsString:@"❤"] || [title containsString:@"♥"]) {
+                        return LTFiredViewOrControl(v);
+                    }
+                    // Also inspect inner UILabel for heart emoji
+                    for (UIView *sub in v.subviews) {
+                        if ([sub isKindOfClass:[UILabel class]]) {
+                            NSString *t = ((UILabel *)sub).text ?: @"";
+                            if ([t containsString:@"❤"] || [t containsString:@"♥"] || [t containsString:@"💕"]) {
+                                return LTFiredViewOrControl(v);
+                            }
+                        }
+                    }
+                }
+            } else if ([v isKindOfClass:[UIButton class]]) {
+                if ([label containsString:@"heart"] || [label containsString:@"like"] || [label containsString:@"love"] ||
+                    [title containsString:@"❤"] || [title containsString:@"♡"]) {
+                    return LTFiredViewOrControl(v);
+                }
+            }
+            [q addObjectsFromArray:v.subviews];
+        }
+    }
+    if (firstEmojiBtn) {
+        return LTFiredViewOrControl(firstEmojiBtn);
+    }
+    return NO;
 }
 
 @interface LPInteractionProxy : NSObject <UIGestureRecognizerDelegate>
@@ -958,15 +1137,12 @@ static UIButton *LTFindReactionButtonInView(UIView *root) {
 
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
 
-    // Attempt to trigger native heart/reaction button if present in the cell
+    // Trigger native heart reaction via ReplyBar reactionQuickPickerView / EmojiReactionButton
     UIView *cellRoot = target;
     while (cellRoot && ![cellRoot isKindOfClass:[UICollectionViewCell class]]) {
         cellRoot = cellRoot.superview;
     }
-    UIButton *reactBtn = LTFindReactionButtonInView(cellRoot ?: target);
-    if (reactBtn) {
-        [reactBtn sendActionsForControlEvents:UIControlEventTouchUpInside];
-    }
+    LTTriggerHeartReaction(cellRoot ?: target);
 
     UIImageView *heart = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"heart.fill"]];
     heart.tintColor = [UIColor colorWithRed:1.0 green:0.25 blue:0.42 alpha:1.0];
@@ -1062,23 +1238,84 @@ static void hook_camViewDidAppear(UIViewController *self, SEL _cmd, BOOL animate
     [[LPVolumeObserver shared] start];
 }
 
-static const void *kLPAttachedKey = &kLPAttachedKey;
 static NSMutableSet<NSString *> *sArchivedInSession = nil;
 
-static void LPHandleHistoryCell(UICollectionViewCell *cell) {
-    if (!cell || !cell.window) return;
+static NSString *LTFindCaptionTextInView(UIView *root, NSString *excludeAuthor) {
+    if (!root) return nil;
+    NSString *best = nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    while (queue.count > 0) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if (v.hidden || v.alpha < 0.05) continue;
+        if ([v isKindOfClass:[UILabel class]]) {
+            NSString *t = [((UILabel *)v).text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (t.length >= 2 && t.length <= 140 && (!excludeAuthor || ![t isEqualToString:excludeAuthor])) {
+                if (!best || t.length > best.length) best = t;
+            }
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+    return best;
+}
 
-    // 1. Attach double-tap like once per cell (ensure userInteractionEnabled)
-    if ([LPConfig shared].enableDoubleTapLike && !objc_getAssociatedObject(cell, kLPAttachedKey)) {
-        UIView *target = LPIvarObject(cell, "imageViewContainer") ?: LPIvarObject(cell, "imageView") ?: cell.contentView ?: cell;
-        if (target) {
-            target.userInteractionEnabled = YES;
+static void LTArchiveCellSnapshot(UICollectionViewCell *cell, UIImageView *explicitIV) {
+    if (!cell) return;
+    UIImageView *iv = explicitIV ?: LPIvarObject(cell, "imageView");
+    if (![iv isKindOfClass:[UIImageView class]] || !iv.image) {
+        iv = LTFindLargestPhotoView(cell.contentView ?: cell);
+    }
+    if (!iv || !iv.image) return;
+    if (iv.image.size.width < 120 || iv.image.size.height < 120) return;
+
+    UILabel *nameLbl = LPIvarObject(cell, "nameLabel");
+    NSString *author = ([nameLbl isKindOfClass:[UILabel class]] && nameLbl.text.length)
+        ? nameLbl.text
+        : (LTFindAuthorTextInView(cell.contentView ?: cell) ?: @"Friend");
+    NSString *caption = LTFindCaptionTextInView(cell.contentView ?: cell, author);
+
+    NSString *mid = LPIvarObject(cell, "md5") ?: LPIvarObject(cell, "id");
+    if (![mid isKindOfClass:[NSString class]] || mid.length == 0) {
+        mid = LTContentIDForImage(iv.image);
+    }
+    if (mid.length == 0) return;
+
+    static dispatch_once_t setOnce;
+    dispatch_once(&setOnce, ^{ sArchivedInSession = [NSMutableSet set]; });
+    if ([sArchivedInSession containsObject:mid]) return;
+    [sArchivedInSession addObject:mid];
+
+    UIImage *snap = iv.image;
+    static dispatch_queue_t sArchiveQueue;
+    static dispatch_once_t aqOnce;
+    dispatch_once(&aqOnce, ^{
+        sArchiveQueue = dispatch_queue_create("com.3nderdev.lockettools.archive", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(sArchiveQueue, ^{
+        [LPArchive archiveSnapshotImage:snap caption:caption author:author momentID:mid];
+    });
+}
+
+static void LPHandleHistoryCell(UICollectionViewCell *cell) {
+    if (!cell) return;
+
+    // 1. Attach double-tap like directly to contentView (works across ALL reused cells, never gated on cell.window)
+    if ([LPConfig shared].enableDoubleTapLike) {
+        UIView *target = cell.contentView ?: cell;
+        target.userInteractionEnabled = YES;
+        BOOL alreadyAdded = NO;
+        for (UIGestureRecognizer *gr in target.gestureRecognizers) {
+            if (gr.delegate == [LPInteractionProxy shared] && [gr isKindOfClass:[UITapGestureRecognizer class]]) {
+                alreadyAdded = YES;
+                break;
+            }
+        }
+        if (!alreadyAdded) {
             UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:[LPInteractionProxy shared] action:@selector(handleDoubleTapLike:)];
             dt.numberOfTapsRequired = 2;
             dt.cancelsTouchesInView = NO;
             dt.delegate = [LPInteractionProxy shared];
             [target addGestureRecognizer:dt];
-            objc_setAssociatedObject(cell, kLPAttachedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
 
@@ -1094,36 +1331,46 @@ static void LPHandleHistoryCell(UICollectionViewCell *cell) {
         }
     }
 
-    // 3. Quiet local snapshot indexing (with recursive fallback when Swift ivars aren't ObjC objects)
-    UIImageView *iv = LPIvarObject(cell, "imageView");
-    if (![iv isKindOfClass:[UIImageView class]] || !iv.image) {
-        iv = LTFindLargestPhotoView(cell.contentView ?: cell);
-    }
-    if (iv && iv.image) {
-        UILabel *nameLbl = LPIvarObject(cell, "nameLabel");
-        NSString *author = ([nameLbl isKindOfClass:[UILabel class]] && nameLbl.text.length)
-            ? nameLbl.text
-            : (LTFindAuthorTextInView(cell.contentView ?: cell) ?: @"Friend");
-        NSString *mid = LPIvarObject(cell, "md5") ?: LPIvarObject(cell, "id");
-        if (![mid isKindOfClass:[NSString class]] || mid.length == 0) {
-            mid = LTContentIDForImage(iv.image);
-        }
-        if (mid.length > 0) {
-            static dispatch_once_t setOnce;
-            dispatch_once(&setOnce, ^{ sArchivedInSession = [NSMutableSet set]; });
-            if (![sArchivedInSession containsObject:mid]) {
-                [sArchivedInSession addObject:mid];
-                UIImage *snap = iv.image;
-                static dispatch_queue_t sArchiveQueue;
-                static dispatch_once_t aqOnce;
-                dispatch_once(&aqOnce, ^{
-                    sArchiveQueue = dispatch_queue_create("com.3nderdev.lockettools.archive", DISPATCH_QUEUE_SERIAL);
-                });
-                dispatch_async(sArchiveQueue, ^{
-                    [LPArchive archiveSnapshotImage:snap caption:nil author:author momentID:mid];
-                });
+    // 3. Archive snapshot if image is already loaded
+    LTArchiveCellSnapshot(cell, nil);
+}
+
+static void LTScanVisibleHistoryCells(void) {
+    UIWindow *w = LTActiveWindow();
+    if (!w) return;
+    NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:w];
+    while (q.count > 0) {
+        UIView *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        if ([v isKindOfClass:[UICollectionViewCell class]]) {
+            NSString *cls = NSStringFromClass([v class]);
+            if ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
+                [cls containsString:@"Timeline"] || LTFindLargestPhotoView(((UICollectionViewCell *)v).contentView) != nil) {
+                LPHandleHistoryCell((UICollectionViewCell *)v);
             }
         }
+        [q addObjectsFromArray:v.subviews];
+    }
+}
+
+static void (*orig_ivSetImage)(id, SEL, UIImage *) = NULL;
+static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
+    if (orig_ivSetImage) orig_ivSetImage(self, _cmd, image);
+    if (!image || image.size.width < 120 || image.size.height < 120) return;
+    UIView *p = self.superview;
+    int depth = 0;
+    while (p && depth < 12) {
+        if ([p isKindOfClass:[UICollectionViewCell class]]) {
+            NSString *cls = NSStringFromClass([p class]);
+            if ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
+                [cls containsString:@"Timeline"] || [cls containsString:@"Feed"] ||
+                [cls containsString:@"PhotoCell"]) {
+                LTArchiveCellSnapshot((UICollectionViewCell *)p, self);
+            }
+            break;
+        }
+        p = p.superview;
+        depth++;
     }
 }
 
@@ -1541,6 +1788,7 @@ static void LTTriggerAuth(void) {
         } else if ([target isEqualToString:@"media"]) {
             [LPMediaTools presentMediaStudioFromViewController:self];
         } else if ([target isEqualToString:@"history"]) {
+            LTScanVisibleHistoryCells();
             [LPArchive presentHistoryHubFromViewController:self];
         }
     }
@@ -1576,6 +1824,12 @@ static void LTTriggerAuth(void) {
         LTSyncPocketState();
     } else if ([key isEqualToString:kPrefPureBlackOLED]) {
         LTApplyAllWindowAppearance();
+    } else if ([key isEqualToString:kPrefBackCam]) {
+        gBackCamOneShotDone = NO;
+        gBackCamRetryCount = 0;
+        if (sw.isOn && sActiveSession) {
+            LTAttemptInitialBackCamFlip(sActiveSession);
+        }
     }
 }
 @end
@@ -1732,6 +1986,7 @@ static void LocketToolsInit(void) {
         LPSwizzleInstance(histCls, @selector(layoutSubviews), (IMP)hook_histCellLayout, (IMP *)&orig_histCellLayout);
     }
     LPSwizzleInstance(objc_getClass("UICollectionViewCell"), @selector(layoutSubviews), (IMP)hook_collCellLayout, (IMP *)&orig_collCellLayout);
+    LPSwizzleInstance(objc_getClass("UIImageView"), @selector(setImage:), (IMP)hook_ivSetImage, (IMP *)&orig_ivSetImage);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (LTPref(kPrefKeepAwake, NO)) {
