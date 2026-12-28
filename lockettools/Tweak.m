@@ -910,7 +910,12 @@ static const void *kLevelSnapKey  = &kLevelSnapKey;
 static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
     CAShapeLayer *level = objc_getAssociatedObject(layer, kLevelLayerKey);
     if (!LTPref(kPrefCamLevel, NO)) {
-        level.hidden = YES;
+        if (level && level.opacity > 0.0f) {
+            [CATransaction begin];
+            [CATransaction setAnimationDuration:0.18];
+            level.opacity = 0.0f;
+            [CATransaction commit];
+        }
         return;
     }
     if (!level) {
@@ -919,6 +924,7 @@ static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
         level.lineCap = kCALineCapRound;
         level.fillColor = UIColor.clearColor.CGColor;
         level.zPosition = 9999;
+        level.opacity = 0.0f;
         [layer addSublayer:level];
         objc_setAssociatedObject(layer, kLevelLayerKey, level, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -939,9 +945,14 @@ static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
     double delta = angle - nearest;
     double absDeg = fabs(delta) * (180.0 / M_PI);
 
-    // Only show when near portrait or landscape (within 10 degrees)
+    // Only show when near portrait or landscape (within 10 degrees) with smooth fade
     if (absDeg > 10.0) {
-        level.hidden = YES;
+        if (level.opacity > 0.0f) {
+            [CATransaction begin];
+            [CATransaction setAnimationDuration:0.18];
+            level.opacity = 0.0f;
+            [CATransaction commit];
+        }
         objc_setAssociatedObject(layer, kLevelSnapKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
@@ -953,7 +964,12 @@ static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
     }
     objc_setAssociatedObject(layer, kLevelSnapKey, @(snapped), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    level.hidden = NO;
+    if (level.opacity < 1.0f) {
+        [CATransaction begin];
+        [CATransaction setAnimationDuration:0.18];
+        level.opacity = 1.0f;
+        [CATransaction commit];
+    }
     CGRect b = layer.bounds;
     level.frame = b;
 
@@ -1937,7 +1953,7 @@ static void LTTriggerAuth(void) {
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return [self.sections[s][@"rows"] count]; }
 - (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)ip {
     NSDictionary *item = self.sections[ip.section][@"rows"][ip.row];
-    return [item[@"type"] isEqualToString:@"slider"] ? 70.0 : UITableViewAutomaticDimension;
+    return UITableViewAutomaticDimension;
 }
 - (void)jpegSliderChanged:(UISlider *)sl {
     NSInteger pct = (NSInteger)lroundf(sl.value);
@@ -1978,26 +1994,44 @@ static void LTTriggerAuth(void) {
         c.selectionStyle = UITableViewCellSelectionStyleNone;
         NSInteger pct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
             ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
-        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(16, 8, tv.bounds.size.width - 100, 20)];
+
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
         lbl.text = item[@"title"];
         lbl.font = [UIFont systemFontOfSize:16];
-        [c.contentView addSubview:lbl];
 
-        UILabel *valLbl = [[UILabel alloc] initWithFrame:CGRectMake(tv.bounds.size.width - 84, 8, 60, 20)];
+        UILabel *valLbl = [[UILabel alloc] init];
+        valLbl.translatesAutoresizingMaskIntoConstraints = NO;
         valLbl.text = [NSString stringWithFormat:@"%ld%%", (long)pct];
-        valLbl.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightMedium];
+        valLbl.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
         valLbl.textColor = [UIColor secondaryLabelColor];
         valLbl.textAlignment = NSTextAlignmentRight;
         valLbl.tag = 9901;
-        [c.contentView addSubview:valLbl];
 
-        UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(16, 34, tv.bounds.size.width - 64, 28)];
+        UISlider *sl = [[UISlider alloc] init];
+        sl.translatesAutoresizingMaskIntoConstraints = NO;
         sl.minimumValue = 0;
         sl.maximumValue = 100;
         sl.value = pct;
         sl.continuous = YES;
         [sl addTarget:self action:@selector(jpegSliderChanged:) forControlEvents:UIControlEventValueChanged];
+
+        [c.contentView addSubview:lbl];
+        [c.contentView addSubview:valLbl];
         [c.contentView addSubview:sl];
+
+        UILayoutGuide *m = c.contentView.layoutMarginsGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [lbl.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+            [lbl.topAnchor constraintEqualToAnchor:c.contentView.topAnchor constant:10],
+            [valLbl.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+            [valLbl.centerYAnchor constraintEqualToAnchor:lbl.centerYAnchor],
+            [valLbl.leadingAnchor constraintGreaterThanOrEqualToAnchor:lbl.trailingAnchor constant:8],
+            [sl.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+            [sl.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+            [sl.topAnchor constraintEqualToAnchor:lbl.bottomAnchor constant:6],
+            [sl.bottomAnchor constraintEqualToAnchor:c.contentView.bottomAnchor constant:-10]
+        ]];
         return c;
     } else if ([type isEqualToString:@"menu"]) {
         UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -2011,10 +2045,26 @@ static void LTTriggerAuth(void) {
             : MAX(0, MIN((NSInteger)names.count - 1, LTIntPref(kPrefAccentIdx, 0)));
 
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [btn setTitle:[NSString stringWithFormat:@"%@ ⌄", names[curIdx]] forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
-        [btn sizeToFit];
-        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        if (@available(iOS 15.0, *)) {
+            UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+            cfg.baseForegroundColor = [UIColor secondaryLabelColor];
+            cfg.image = [UIImage systemImageNamed:@"chevron.up.chevron.down"
+                               withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
+            cfg.imagePlacement = NSDirectionalRectEdgeTrailing;
+            cfg.imagePadding = 5.0;
+            cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+            cfg.title = names[curIdx];
+            btn.configuration = cfg;
+            btn.changesSelectionAsPrimaryAction = YES;
+        } else {
+            [btn setTitle:names[curIdx] forState:UIControlStateNormal];
+            [btn setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
+            UIImage *chev = [UIImage systemImageNamed:@"chevron.up.chevron.down"];
+            [btn setImage:chev forState:UIControlStateNormal];
+            btn.tintColor = [UIColor secondaryLabelColor];
+            btn.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
+        }
 
         if (@available(iOS 14.0, *)) {
             NSMutableArray<UIAction *> *actions = [NSMutableArray array];
@@ -2038,7 +2088,12 @@ static void LTTriggerAuth(void) {
             btn.menu = [UIMenu menuWithTitle:@"" children:actions];
             btn.showsMenuAsPrimaryAction = YES;
         }
-        c.accessoryView = btn;
+        [c.contentView addSubview:btn];
+        UILayoutGuide *m = c.contentView.layoutMarginsGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [btn.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+            [btn.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor]
+        ]];
         return c;
     } else {
         UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
