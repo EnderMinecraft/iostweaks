@@ -169,6 +169,16 @@ static void LTApplyWindowAppearance(UIWindow *w) {
         w.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
         if (w.windowLevel == UIWindowLevelNormal && w.isKeyWindow) {
             w.backgroundColor = [UIColor blackColor];
+            UIViewController *vc = w.rootViewController;
+            while (vc) {
+                if (vc.view.backgroundColor) {
+                    CGFloat white = 0, alpha = 0;
+                    if ([vc.view.backgroundColor getWhite:&white alpha:&alpha] && alpha > 0.9 && white < 0.22) {
+                        vc.view.backgroundColor = [UIColor blackColor];
+                    }
+                }
+                vc = vc.presentedViewController;
+            }
         }
     } else {
         w.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
@@ -2075,10 +2085,7 @@ static void LTTriggerAuth(void) {
         if (@available(iOS 15.0, *)) {
             UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
             cfg.baseForegroundColor = [UIColor secondaryLabelColor];
-            cfg.image = [UIImage systemImageNamed:@"chevron.up.chevron.down"
-                               withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]];
-            cfg.imagePlacement = NSDirectionalRectEdgeTrailing;
-            cfg.imagePadding = 5.0;
+            // changesSelectionAsPrimaryAction draws the native chevron.up.chevron.down indicator automatically
             cfg.contentInsets = NSDirectionalEdgeInsetsZero;
             cfg.title = names[curIdx];
             btn.configuration = cfg;
@@ -2327,6 +2334,29 @@ static void LocketToolsInit(void) {
 
     // Orientation & Notification privacy
     LPSwizzleInstance(objc_getClass("UIViewController"), @selector(supportedInterfaceOrientations), (IMP)hook_orient, &orig_orient);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id appDel = [UIApplication sharedApplication].delegate;
+        if (appDel) {
+            static IMP orig_appOrient = NULL;
+            SEL sel = @selector(application:supportedInterfaceOrientationsForWindow:);
+            Class dc = object_getClass(appDel);
+            if (![appDel respondsToSelector:sel]) {
+                class_addMethod(dc, sel, imp_implementationWithBlock(^UIInterfaceOrientationMask(id _s, UIApplication *a, UIWindow *w) {
+                    return LTPref(kPrefPortraitLock, NO) ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskAllButUpsideDown;
+                }), "Q@:@@");
+            } else {
+                Method m = class_getInstanceMethod(dc, sel);
+                if (m) {
+                    orig_appOrient = method_getImplementation(m);
+                    method_setImplementation(m, imp_implementationWithBlock(^UIInterfaceOrientationMask(id _s, UIApplication *a, UIWindow *w) {
+                        if (LTPref(kPrefPortraitLock, NO)) return UIInterfaceOrientationMaskPortrait;
+                        typedef UIInterfaceOrientationMask (*Fn)(id, SEL, UIApplication *, UIWindow *);
+                        return ((Fn)orig_appOrient)(_s, sel, a, w);
+                    }));
+                }
+            }
+        }
+    });
     LPSwizzleInstance(objc_getClass("UNMutableNotificationContent"), @selector(setBody:), (IMP)hook_setNotifBody, &orig_setNotifBody);
 
     // Camera hooks (LocketTools)
