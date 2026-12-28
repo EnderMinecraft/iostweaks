@@ -167,9 +167,14 @@ static void LTApplyWindowAppearance(UIWindow *w) {
     if (!w) return;
     if (LTPref(kPrefPureBlackOLED, NO)) {
         w.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-        w.backgroundColor = [UIColor blackColor];
+        if (w.windowLevel == UIWindowLevelNormal && w.isKeyWindow) {
+            w.backgroundColor = [UIColor blackColor];
+        }
     } else {
         w.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+        if (w.windowLevel == UIWindowLevelNormal) {
+            w.backgroundColor = nil;
+        }
     }
     NSInteger idx = LTIntPref(kPrefAccentIdx, 0);
     NSArray<UIColor *> *colors = LTAccentColors();
@@ -1600,6 +1605,28 @@ static void (*orig_ivSetImage)(id, SEL, UIImage *) = NULL;
 static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
     if (orig_ivSetImage) orig_ivSetImage(self, _cmd, image);
     if (!image || image.size.width < 120 || image.size.height < 120) return;
+
+    // Auto-save Locket captures from CameraViewController's capturedImageView / capturedOriginalImageView
+    if (LTPref(kPrefAutoSave, NO) && sCameraVC && image.size.width >= 300 && image.size.height >= 300) {
+        id capIV = LPIvarObject(sCameraVC, "capturedImageView");
+        id origIV = LPIvarObject(sCameraVC, "capturedOriginalImageView");
+        if (self == capIV || self == origIV) {
+            NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
+                ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
+            CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
+            NSData *jpg = UIImageJPEGRepresentation(image, q);
+            if (jpg.length) {
+                NSUInteger sampleLen = MIN(jpg.length, (NSUInteger)64);
+                NSData *head = [jpg subdataWithRange:NSMakeRange(0, sampleLen)];
+                NSUInteger h = head.hash ^ jpg.length;
+                if (h != gLastSavedHash) {
+                    gLastSavedHash = h;
+                    LTSaveDataToPhotos(jpg);
+                }
+            }
+            return;
+        }
+    }
     UIView *p = self.superview;
     int depth = 0;
     while (p && depth < 12) {
@@ -1952,7 +1979,6 @@ static void LTTriggerAuth(void) {
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return self.sections[s][@"title"]; }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return [self.sections[s][@"rows"] count]; }
 - (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)ip {
-    NSDictionary *item = self.sections[ip.section][@"rows"][ip.row];
     return UITableViewAutomaticDimension;
 }
 - (void)jpegSliderChanged:(UISlider *)sl {
