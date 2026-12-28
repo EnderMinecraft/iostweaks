@@ -1,0 +1,8 @@
+Package: com.3nderdev.lockettools
+Name: LocketTools
+Version: 1.1.0
+Architecture: iphoneos-arm
+Description: Standalone telemetry blocker, review prompt hider, camera/UX utilities, Media Studio, History Hub, and privacy tools for Locket.
+Maintainer: 3nderdev
+Author: 3nderdev
+Section: Tweaks

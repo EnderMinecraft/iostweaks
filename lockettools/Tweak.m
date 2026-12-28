@@ -1,0 +1,1413 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <StoreKit/StoreKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreMotion/CoreMotion.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#import <UserNotifications/UserNotifications.h>
+#import <objc/runtime.h>
+
+#import "LPConfig.h"
+#import "LPMediaTools.h"
+#import "LPArchive.h"
+
+// ============================================================
+// Preferences (LocketTools)
+// ============================================================
+static NSString *const kPrefBlockAds       = @"LT_BlockAds";
+static NSString *const kPrefKeepAwake      = @"LT_KeepAwake";
+static NSString *const kPrefHideReview     = @"LT_HideReview";
+static NSString *const kPrefCamGrid        = @"LT_CamGrid";
+static NSString *const kPrefCamLevel       = @"LT_CamLevel";
+static NSString *const kPrefBackCam        = @"LT_BackCam";
+static NSString *const kPrefTorchHold      = @"LT_TorchHold";
+static NSString *const kPrefFullPhotoFit   = @"LT_FullPhotoFit";
+static NSString *const kPrefFullBrightness = @"LT_FullBrightness";
+static NSString *const kPrefPocketLock     = @"LT_PocketLock";
+static NSString *const kPrefAutoSave       = @"LT_AutoSave";
+static NSString *const kPrefJpegQualityIdx = @"LT_JpegQualityIdx";
+static NSString *const kPrefPureBlackOLED  = @"LT_PureBlackOLED";
+static NSString *const kPrefAccentIdx      = @"LT_AccentIdx";
+static NSString *const kPrefMuteHaptics    = @"LT_MuteHaptics";
+static NSString *const kPrefPortraitLock   = @"LT_PortraitLock";
+static NSString *const kPrefAppLock        = @"LT_AppLock";
+static NSString *const kPrefPrivacyShield  = @"LT_PrivacyShield";
+static NSString *const kPrefNotifPrivacy   = @"LT_NotifPrivacy";
+static NSString *const kPrefCaptionPhrases = @"LT_CaptionPhrases";
+static NSString *const kPrefFriendBooks    = @"LT_FriendNicknames";
+
+static BOOL LTPref(NSString *key, BOOL def) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    return [d objectForKey:key] ? [d boolForKey:key] : def;
+}
+
+static void LTSetPref(NSString *key, BOOL val) {
+    [[NSUserDefaults standardUserDefaults] setBool:val forKey:key];
+}
+
+static NSInteger LTIntPref(NSString *key, NSInteger def) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    return [d objectForKey:key] ? [d integerForKey:key] : def;
+}
+
+static void LTSetIntPref(NSString *key, NSInteger val) {
+    [[NSUserDefaults standardUserDefaults] setInteger:val forKey:key];
+}
+
+static NSArray<UIColor *> *LTAccentColors(void) {
+    return @[
+        [UIColor systemBlueColor],
+        [UIColor colorWithRed:1.0 green:0.78 blue:0.18 alpha:1.0], // Gold
+        [UIColor colorWithRed:1.0 green:0.42 blue:0.38 alpha:1.0], // Coral
+        [UIColor colorWithRed:0.20 green:0.82 blue:0.62 alpha:1.0], // Mint
+        [UIColor colorWithRed:0.68 green:0.52 blue:0.98 alpha:1.0], // Lavender
+        [UIColor colorWithRed:0.24 green:0.68 blue:1.0 alpha:1.0],  // Sky
+    ];
+}
+
+static NSArray<NSString *> *LTAccentNames(void) {
+    return @[@"Default", @"Gold", @"Coral", @"Mint", @"Lavender", @"Sky"];
+}
+
+static NSArray<NSNumber *> *LTJpegQualities(void) {
+    return @[@(-1.0), @(1.0), @(0.9), @(0.75), @(0.5)];
+}
+
+static NSArray<NSString *> *LTJpegQualityNames(void) {
+    return @[@"Default", @"100%", @"90%", @"75%", @"50%"];
+}
+
+static NSArray<NSString *> *LTVolumeModeNames(void) {
+    return @[@"Off", @"Capture Shutter", @"Zoom In / Out"];
+}
+
+static UIWindow *LTActiveWindow(void) {
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (s.activationState == UISceneActivationStateForegroundActive && [s isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                if (w.isKeyWindow) return w;
+            }
+            return ((UIWindowScene *)s).windows.firstObject;
+        }
+    }
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) {
+            UIWindow *w = ((UIWindowScene *)s).windows.firstObject;
+            if (w) return w;
+        }
+    }
+    return nil;
+}
+
+static UIViewController *LTTopVC(UIWindow *w) {
+    UIViewController *vc = w.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+static UIViewController *LTOwningVC(UIView *view) {
+    UIResponder *r = view;
+    while (r) {
+        if ([r isKindOfClass:[UIViewController class]]) return (UIViewController *)r;
+        r = r.nextResponder;
+    }
+    return nil;
+}
+
+static id LPIvarObject(id obj, const char *name) {
+    if (!obj || !name) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return nil;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (!enc || (enc[0] != '@' && enc[0] != '#')) return nil;
+    return object_getIvar(obj, iv);
+}
+
+static BOOL LPSwizzleInstance(Class cls, SEL sel, IMP newIMP, IMP *origOut) {
+    if (!cls) return NO;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    const char *types = method_getTypeEncoding(m);
+    if (origOut) *origOut = method_getImplementation(m);
+    if (!class_addMethod(cls, sel, newIMP, types)) {
+        method_setImplementation(m, newIMP);
+    }
+    return YES;
+}
+
+static void SwizzleClass(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+    if (!cls) return;
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) return;
+    IMP prev = method_setImplementation(m, newImp);
+    if (origOut) *origOut = prev;
+}
+
+static void LTApplyWindowAppearance(UIWindow *w) {
+    if (!w) return;
+    if (LTPref(kPrefPureBlackOLED, NO)) {
+        w.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        w.backgroundColor = [UIColor blackColor];
+    } else {
+        w.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+    }
+    NSInteger idx = LTIntPref(kPrefAccentIdx, 0);
+    NSArray<UIColor *> *colors = LTAccentColors();
+    if (idx > 0 && idx < (NSInteger)colors.count) {
+        w.tintColor = colors[idx];
+    } else {
+        w.tintColor = nil;
+    }
+}
+
+static void LTApplyAllWindowAppearance(void) {
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                LTApplyWindowAppearance(w);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// 1. Telemetry / ad host blocker (local NSURLProtocol) & Ghost Mode
+// ------------------------------------------------------------
+static NSArray<NSString *> *LTBlockedHosts(void) {
+    return @[
+        @"appsflyersdk.com",
+        @"vungle.com",
+        @"moloco.com",
+        @"adsmoloco.com",
+        @"app-analytics-services.com",
+        @"app-ads-services.com",
+        @"sentry.locketcamera.com",
+        @"analytics.locketcamera.com"
+    ];
+}
+
+static BOOL LTIsBlockedHost(NSString *host) {
+    if (!host.length || !LTPref(kPrefBlockAds, YES)) return NO;
+    NSString *lower = host.lowercaseString;
+    for (NSString *suffix in LTBlockedHosts()) {
+        if ([lower isEqualToString:suffix] || [lower hasSuffix:[@"." stringByAppendingString:suffix]]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+@interface LTBlockURLProtocol : NSURLProtocol
+@end
+
+@implementation LTBlockURLProtocol
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    return LTIsBlockedHost(request.URL.host);
+}
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
+    return request;
+}
+- (void)startLoading {
+    NSError *err = [NSError errorWithDomain:NSURLErrorDomain
+                                       code:NSURLErrorCancelled
+                                   userInfo:@{NSLocalizedDescriptionKey: @"Blocked by LocketTools"}];
+    [self.client URLProtocol:self didFailWithError:err];
+}
+- (void)stopLoading {}
+@end
+
+static void LTInjectProtocol(NSURLSessionConfiguration *cfg) {
+    if (!cfg) return;
+    NSMutableArray *protos = [NSMutableArray arrayWithArray:cfg.protocolClasses ?: @[]];
+    if (![protos containsObject:[LTBlockURLProtocol class]]) {
+        [protos insertObject:[LTBlockURLProtocol class] atIndex:0];
+        cfg.protocolClasses = protos;
+    }
+}
+
+static IMP orig_defaultCfg = NULL;
+static NSURLSessionConfiguration *hook_defaultCfg(id self, SEL _cmd) {
+    typedef NSURLSessionConfiguration *(*Fn)(id, SEL);
+    NSURLSessionConfiguration *cfg = ((Fn)orig_defaultCfg)(self, _cmd);
+    LTInjectProtocol(cfg);
+    return cfg;
+}
+
+static IMP orig_ephemeralCfg = NULL;
+static NSURLSessionConfiguration *hook_ephemeralCfg(id self, SEL _cmd) {
+    typedef NSURLSessionConfiguration *(*Fn)(id, SEL);
+    NSURLSessionConfiguration *cfg = ((Fn)orig_ephemeralCfg)(self, _cmd);
+    LTInjectProtocol(cfg);
+    return cfg;
+}
+
+static NSURLSessionDataTask *(*orig_dataTaskWithReq)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)) = NULL;
+static NSURLSessionDataTask *hook_dataTaskWithReq(NSURLSession *self, SEL _cmd, NSURLRequest *req, void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    if ([LPConfig shared].ghostModeEnabled && req.URL) {
+        NSString *urlStr = req.URL.absoluteString ?: @"";
+        for (NSString *frag in [LPConfig shared].ghostBlockedPathFragments) {
+            if (frag.length > 0 && [urlStr rangeOfString:frag options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                if (handler) {
+                    NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:req.URL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"application/json"}];
+                    NSData *empty = [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+                    dispatch_async(dispatch_get_main_queue(), ^{ handler(empty, resp, nil); });
+                }
+                return [self dataTaskWithURL:[NSURL URLWithString:@"about:blank"]];
+            }
+        }
+    }
+    return orig_dataTaskWithReq ? orig_dataTaskWithReq(self, _cmd, req, handler) : nil;
+}
+
+// ------------------------------------------------------------
+// 2. Review prompt & haptics suppression
+// ------------------------------------------------------------
+static void hook_noopReview(id self, SEL _cmd) {}
+static void hook_noopReviewScene(id self, SEL _cmd, id scene) {}
+
+static IMP orig_impact = NULL;
+static void hook_impact(id self, SEL _cmd) {
+    if (LTPref(kPrefMuteHaptics, NO)) return;
+    typedef void (*Fn)(id, SEL);
+    ((Fn)orig_impact)(self, _cmd);
+}
+
+static IMP orig_impactInt = NULL;
+static void hook_impactInt(id self, SEL _cmd, CGFloat intensity) {
+    if (LTPref(kPrefMuteHaptics, NO)) return;
+    typedef void (*Fn)(id, SEL, CGFloat);
+    ((Fn)orig_impactInt)(self, _cmd, intensity);
+}
+
+static IMP orig_notifHaptic = NULL;
+static void hook_notifHaptic(id self, SEL _cmd, NSInteger type) {
+    if (LTPref(kPrefMuteHaptics, NO)) return;
+    typedef void (*Fn)(id, SEL, NSInteger);
+    ((Fn)orig_notifHaptic)(self, _cmd, type);
+}
+
+static IMP orig_selHaptic = NULL;
+static void hook_selHaptic(id self, SEL _cmd) {
+    if (LTPref(kPrefMuteHaptics, NO)) return;
+    typedef void (*Fn)(id, SEL);
+    ((Fn)orig_selHaptic)(self, _cmd);
+}
+
+// ------------------------------------------------------------
+// 3. Orientation lock, Notification preview shield & Toast banner
+// ------------------------------------------------------------
+static IMP orig_orient = NULL;
+static UIInterfaceOrientationMask hook_orient(id self, SEL _cmd) {
+    if (LTPref(kPrefPortraitLock, NO)) return UIInterfaceOrientationMaskPortrait;
+    typedef UIInterfaceOrientationMask (*Fn)(id, SEL);
+    return ((Fn)orig_orient)(self, _cmd);
+}
+
+static IMP orig_setNotifBody = NULL;
+static void hook_setNotifBody(id self, SEL _cmd, NSString *body) {
+    if (LTPref(kPrefNotifPrivacy, NO) && body.length) {
+        body = @"New notification";
+    }
+    typedef void (*Fn)(id, SEL, NSString *);
+    ((Fn)orig_setNotifBody)(self, _cmd, body);
+}
+
+static void LPShowBanner(NSString *message, UIColor *bgColor) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = LTActiveWindow();
+        if (!win) return;
+        UILabel *banner = [[UILabel alloc] init];
+        banner.text = message;
+        banner.textColor = UIColor.whiteColor;
+        banner.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        banner.textAlignment = NSTextAlignmentCenter;
+        banner.backgroundColor = bgColor ?: [UIColor colorWithRed:0.85 green:0.22 blue:0.22 alpha:0.95];
+        banner.layer.cornerRadius = 18;
+        banner.clipsToBounds = YES;
+        banner.numberOfLines = 2;
+
+        CGFloat topInset = win.safeAreaInsets.top + 8;
+        CGFloat w = MIN(win.bounds.size.width - 32, 360);
+        banner.frame = CGRectMake((win.bounds.size.width - w) / 2.0, -60, w, 40);
+        [win addSubview:banner];
+
+        [UIView animateWithDuration:0.28 animations:^{
+            banner.frame = CGRectMake((win.bounds.size.width - w) / 2.0, topInset, w, 40);
+        } completion:^(BOOL finished) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [UIView animateWithDuration:0.25 animations:^{
+                    banner.alpha = 0;
+                    banner.frame = CGRectMake((win.bounds.size.width - w) / 2.0, -60, w, 40);
+                } completion:^(BOOL f) { [banner removeFromSuperview]; }];
+            });
+        }];
+    });
+}
+
+// ------------------------------------------------------------
+// 4. Camera helpers: back cam, torch hold, grid, level, full fit, volume shutter/zoom
+// ------------------------------------------------------------
+static __weak UIViewController *sCameraVC = nil;
+static MPVolumeView *sHiddenVolumeView = nil;
+static float sLastOutputVolume = -1.0f;
+static BOOL sResettingVolume = NO;
+static NSTimeInterval sLastFailureBannerTime = 0;
+
+@interface LPVolumeObserver : NSObject
++ (instancetype)shared;
+- (void)start;
+@end
+
+@implementation LPVolumeObserver
++ (instancetype)shared {
+    static LPVolumeObserver *inst;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ inst = [[LPVolumeObserver alloc] init]; });
+    return inst;
+}
+- (void)start {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!sHiddenVolumeView) {
+            sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-200, -200, 10, 10)];
+            sHiddenVolumeView.alpha = 0.001;
+            UIWindow *w = LTActiveWindow();
+            if (w) [w addSubview:sHiddenVolumeView];
+        }
+        AVAudioSession *sess = [AVAudioSession sharedInstance];
+        [sess setActive:YES error:nil];
+        sLastOutputVolume = sess.outputVolume;
+        static dispatch_once_t kvoOnce;
+        dispatch_once(&kvoOnce, ^{
+            [sess addObserver:self forKeyPath:@"outputVolume" options:NSKeyValueObservingOptionNew context:NULL];
+        });
+    });
+}
+- (void)resetVolumeSliderTo:(float)target {
+    for (UIView *sub in sHiddenVolumeView.subviews) {
+        if ([sub isKindOfClass:[UISlider class]]) {
+            sResettingVolume = YES;
+            ((UISlider *)sub).value = target;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                sResettingVolume = NO;
+            });
+            break;
+        }
+    }
+}
+- (void)triggerCapture {
+    UIViewController *cam = sCameraVC;
+    if (!cam || !cam.view.window) return;
+    id btn = LPIvarObject(cam, "captureButton") ?: LPIvarObject(cam, "primaryCameraButton");
+    if ([btn isKindOfClass:[UIControl class]]) {
+        [(UIControl *)btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    }
+}
+- (void)adjustZoomDelta:(float)delta {
+    AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (!dev) return;
+    if ([dev lockForConfiguration:nil]) {
+        CGFloat minZ = dev.minAvailableVideoZoomFactor;
+        CGFloat maxZ = MIN(dev.maxAvailableVideoZoomFactor, 8.0);
+        CGFloat nextZ = MAX(minZ, MIN(maxZ, dev.videoZoomFactor + delta));
+        dev.videoZoomFactor = nextZ;
+        [dev unlockForConfiguration];
+    }
+}
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (![keyPath isEqualToString:@"outputVolume"] || sResettingVolume) return;
+    LPVolumeMode mode = [LPConfig shared].volumeMode;
+    if (mode == LPVolumeModeOff || !sCameraVC || !sCameraVC.view.window) return;
+
+    float newVol = [change[NSKeyValueChangeNewKey] floatValue];
+    float diff = newVol - sLastOutputVolume;
+    if (fabsf(diff) < 0.001f) return;
+
+    if (mode == LPVolumeModeCapture) {
+        [self triggerCapture];
+    } else if (mode == LPVolumeModeZoom) {
+        float step = [LPConfig shared].volumeZoomStep;
+        [self adjustZoomDelta:(diff > 0 ? step : -step)];
+    }
+
+    float baseline = (sLastOutputVolume > 0.05f && sLastOutputVolume < 0.95f) ? sLastOutputVolume : 0.5f;
+    sLastOutputVolume = baseline;
+    [self resetVolumeSliderTo:baseline];
+}
+@end
+
+static void LTApplyTorch(BOOL enable) {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+        if (!dev || !dev.hasTorch) return;
+        NSError *err = nil;
+        if ([dev lockForConfiguration:&err]) {
+            AVCaptureTorchMode target = enable ? AVCaptureTorchModeOn : AVCaptureTorchModeOff;
+            if ([dev isTorchModeSupported:target]) {
+                dev.torchMode = target;
+            }
+            [dev unlockForConfiguration];
+        }
+    });
+}
+
+static IMP orig_defaultDev = NULL;
+static AVCaptureDevice *hook_defaultDev(id self, SEL _cmd, AVCaptureDeviceType type, AVMediaType media, AVCaptureDevicePosition pos) {
+    if (LTPref(kPrefBackCam, NO) && [media isEqualToString:AVMediaTypeVideo] && pos == AVCaptureDevicePositionFront) {
+        pos = AVCaptureDevicePositionBack;
+    }
+    typedef AVCaptureDevice *(*Fn)(id, SEL, AVCaptureDeviceType, AVMediaType, AVCaptureDevicePosition);
+    return ((Fn)orig_defaultDev)(self, _cmd, type, media, pos);
+}
+
+static IMP orig_startRunning = NULL;
+static void hook_startRunning(AVCaptureSession *self, SEL _cmd) {
+    typedef void (*Fn)(id, SEL);
+    ((Fn)orig_startRunning)(self, _cmd);
+    if (LTPref(kPrefTorchHold, NO)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LTApplyTorch(YES);
+        });
+    }
+}
+
+@interface LTLevelTracker : NSObject
+@property (nonatomic, strong) CMMotionManager *mgr;
+@property (nonatomic, assign) double rollAngle;
+@property (nonatomic, assign) BOOL running;
++ (instancetype)shared;
+- (void)syncState;
+@end
+
+@implementation LTLevelTracker
++ (instancetype)shared {
+    static LTLevelTracker *inst;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        inst = [LTLevelTracker new];
+        inst.mgr = [CMMotionManager new];
+        inst.mgr.deviceMotionUpdateInterval = 1.0 / 30.0;
+    });
+    return inst;
+}
+- (void)syncState {
+    BOOL want = LTPref(kPrefCamLevel, NO);
+    if (want && !self.running && self.mgr.deviceMotionAvailable) {
+        self.running = YES;
+        __weak typeof(self) ws = self;
+        [self.mgr startDeviceMotionUpdatesToQueue:[NSOperationQueue mainQueue] withHandler:^(CMDeviceMotion *motion, NSError *error) {
+            if (!motion) return;
+            ws.rollAngle = atan2(motion.gravity.x, -motion.gravity.y);
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"LTLevelDidUpdate" object:nil];
+        }];
+    } else if (!want && self.running) {
+        self.running = NO;
+        [self.mgr stopDeviceMotionUpdates];
+    }
+}
+@end
+
+static const void *kGridLayerKey  = &kGridLayerKey;
+static const void *kLevelLayerKey = &kLevelLayerKey;
+static const void *kLevelObsKey   = &kLevelObsKey;
+
+static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
+    CAShapeLayer *level = objc_getAssociatedObject(layer, kLevelLayerKey);
+    if (!LTPref(kPrefCamLevel, NO)) {
+        level.hidden = YES;
+        return;
+    }
+    if (!level) {
+        level = [CAShapeLayer layer];
+        level.lineWidth = 1.5;
+        level.fillColor = UIColor.clearColor.CGColor;
+        level.zPosition = 9999;
+        [layer addSublayer:level];
+        objc_setAssociatedObject(layer, kLevelLayerKey, level, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        __weak AVCaptureVideoPreviewLayer *wl = layer;
+        id obs = [[NSNotificationCenter defaultCenter] addObserverForName:@"LTLevelDidUpdate"
+                                                                   object:nil
+                                                                    queue:[NSOperationQueue mainQueue]
+                                                               usingBlock:^(NSNotification *n) {
+            if (wl) LTUpdateLevelLayer(wl);
+        }];
+        objc_setAssociatedObject(layer, kLevelObsKey, obs, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    level.hidden = NO;
+    CGRect b = layer.bounds;
+    level.frame = b;
+    double angle = [LTLevelTracker shared].rollAngle;
+    BOOL leveled = fabs(angle) < (2.0 * M_PI / 180.0);
+    level.strokeColor = leveled
+        ? [UIColor colorWithRed:0.2 green:0.92 blue:0.45 alpha:0.95].CGColor
+        : [UIColor colorWithWhite:1.0 alpha:0.8].CGColor;
+    CGFloat cx = CGRectGetMidX(b), cy = CGRectGetMidY(b);
+    CGFloat halfLen = MIN(b.size.width, b.size.height) * 0.24;
+    CGFloat dx = cos(angle) * halfLen;
+    CGFloat dy = sin(angle) * halfLen;
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(cx - dx, cy - dy)];
+    [p addLineToPoint:CGPointMake(cx + dx, cy + dy)];
+    level.path = p.CGPath;
+}
+
+static IMP orig_previewLayout = NULL;
+static void hook_previewLayout(AVCaptureVideoPreviewLayer *self, SEL _cmd) {
+    typedef void (*Fn)(id, SEL);
+    ((Fn)orig_previewLayout)(self, _cmd);
+
+    if (LTPref(kPrefFullPhotoFit, NO)) {
+        self.videoGravity = AVLayerVideoGravityResizeAspect;
+    }
+
+    CAShapeLayer *grid = objc_getAssociatedObject(self, kGridLayerKey);
+    if (LTPref(kPrefCamGrid, NO)) {
+        if (!grid) {
+            grid = [CAShapeLayer layer];
+            grid.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+            grid.lineWidth = 0.75;
+            grid.fillColor = UIColor.clearColor.CGColor;
+            grid.zPosition = 9998;
+            [self addSublayer:grid];
+            objc_setAssociatedObject(self, kGridLayerKey, grid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        grid.hidden = NO;
+        CGRect b = self.bounds;
+        grid.frame = b;
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        CGFloat w = b.size.width, h = b.size.height;
+        [p moveToPoint:CGPointMake(w / 3.0, 0)];         [p addLineToPoint:CGPointMake(w / 3.0, h)];
+        [p moveToPoint:CGPointMake(w * 2.0 / 3.0, 0)];   [p addLineToPoint:CGPointMake(w * 2.0 / 3.0, h)];
+        [p moveToPoint:CGPointMake(0, h / 3.0)];         [p addLineToPoint:CGPointMake(w, h / 3.0)];
+        [p moveToPoint:CGPointMake(0, h * 2.0 / 3.0)];   [p addLineToPoint:CGPointMake(w, h * 2.0 / 3.0)];
+        grid.path = p.CGPath;
+    } else {
+        grid.hidden = YES;
+    }
+
+    [[LTLevelTracker shared] syncState];
+    LTUpdateLevelLayer(self);
+}
+
+static NSUInteger gLastSavedHash = 0;
+static IMP orig_fileDataRep = NULL;
+static NSData *hook_fileDataRep(id self, SEL _cmd) {
+    typedef NSData *(*Fn)(id, SEL);
+    NSData *data = ((Fn)orig_fileDataRep)(self, _cmd);
+    if (!data.length) return data;
+
+    NSInteger qIdx = LTIntPref(kPrefJpegQualityIdx, 0);
+    NSArray<NSNumber *> *quals = LTJpegQualities();
+    if (qIdx > 0 && qIdx < (NSInteger)quals.count) {
+        CGFloat q = quals[qIdx].doubleValue;
+        if (q > 0.0) {
+            UIImage *img = [UIImage imageWithData:data];
+            if (img) {
+                NSData *reenc = UIImageJPEGRepresentation(img, q);
+                if (reenc.length) data = reenc;
+            }
+        }
+    }
+
+    if (LTPref(kPrefAutoSave, NO)) {
+        NSUInteger h = data.hash ^ data.length;
+        if (h != gLastSavedHash) {
+            gLastSavedHash = h;
+            UIImage *img = [UIImage imageWithData:data];
+            if (img) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil);
+                });
+            }
+        }
+    }
+    return data;
+}
+
+// ------------------------------------------------------------
+// 5. Display, Popups, Contact Masking, Double-Tap Like, Unmute & Archive (LocketPlus)
+// ------------------------------------------------------------
+static NSString *LPMaskContactText(NSString *text) {
+    if (text.length < 5) return text;
+    NSRange at = [text rangeOfString:@"@"];
+    if (at.location != NSNotFound && at.location > 0 && [text rangeOfString:@"." options:0 range:NSMakeRange(at.location, text.length - at.location)].location != NSNotFound) {
+        NSString *first = [text substringToIndex:1];
+        NSRange lastDot = [text rangeOfString:@"." options:NSBackwardsSearch];
+        if (lastDot.location != NSNotFound && lastDot.location > at.location) {
+            NSString *tld = [text substringFromIndex:lastDot.location];
+            return [NSString stringWithFormat:@"%@***@***%@", first, tld];
+        }
+    }
+    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    NSString *digits = [[text componentsSeparatedByCharactersInSet:nonDigits] componentsJoinedByString:@""];
+    if (digits.length >= 8 && digits.length <= 15) {
+        NSString *prefix = [text hasPrefix:@"+"] ? @"+" : @"";
+        NSString *tail = [digits substringFromIndex:digits.length - 3];
+        return [NSString stringWithFormat:@"%@*** *** %@", prefix, tail];
+    }
+    return text;
+}
+
+@interface LPInteractionProxy : NSObject
++ (instancetype)shared;
+- (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr;
+@end
+
+@implementation LPInteractionProxy
++ (instancetype)shared {
+    static LPInteractionProxy *inst;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ inst = [[LPInteractionProxy alloc] init]; });
+    return inst;
+}
+- (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr {
+    if (![LPConfig shared].enableDoubleTapLike) return;
+    UIView *target = gr.view;
+    CGPoint pt = [gr locationInView:target];
+
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+
+    UIImageView *heart = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"heart.fill"]];
+    heart.tintColor = [UIColor colorWithRed:1.0 green:0.25 blue:0.42 alpha:1.0];
+    heart.frame = CGRectMake(0, 0, 74, 74);
+    heart.center = pt;
+    heart.transform = CGAffineTransformMakeScale(0.3, 0.3);
+    [target addSubview:heart];
+
+    [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:0.55 initialSpringVelocity:0.8 options:0 animations:^{
+        heart.transform = CGAffineTransformMakeScale(1.15, 1.15);
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.28 delay:0.15 options:UIViewAnimationOptionCurveEaseIn animations:^{
+            heart.alpha = 0;
+            heart.transform = CGAffineTransformMakeScale(1.5, 1.5);
+        } completion:^(BOOL f) { [heart removeFromSuperview]; }];
+    }];
+}
+@end
+
+static void (*orig_setPreferredFPS)(id, SEL, NSInteger) = NULL;
+static void hook_setPreferredFPS(id self, SEL _cmd, NSInteger fps) {
+    if ([LPConfig shared].force120Hz && fps > 0 && fps < 120) fps = 120;
+    if (orig_setPreferredFPS) orig_setPreferredFPS(self, _cmd, fps);
+}
+
+static void (*orig_setPreferredRange)(id, SEL, CAFrameRateRange) = NULL;
+static void hook_setPreferredRange(id self, SEL _cmd, CAFrameRateRange range) {
+    if ([LPConfig shared].force120Hz) {
+        range = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
+    }
+    if (orig_setPreferredRange) orig_setPreferredRange(self, _cmd, range);
+}
+
+static NSSet<NSString *> *sBlockedPopupClasses;
+static NSSet<NSString *> *sBlockedPaywallClasses;
+static NSSet<NSString *> *sBlockedTipViewClasses;
+static NSSet<NSString *> *sMaskedProfileVCClasses;
+
+static void (*orig_presentVC)(id, SEL, UIViewController *, BOOL, void (^)(void)) = NULL;
+static void hook_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+    NSString *clsName = NSStringFromClass([vc class]);
+    if ([LPConfig shared].hidePopupsAndTips && [sBlockedPopupClasses containsObject:clsName]) {
+        if (completion) completion();
+        return;
+    }
+    if ([LPConfig shared].hidePaywallPrompts && [sBlockedPaywallClasses containsObject:clsName]) {
+        if (completion) completion();
+        return;
+    }
+    if (orig_presentVC) orig_presentVC(self, _cmd, vc, animated, completion);
+}
+
+static void (*orig_viewDidMoveToWindow)(id, SEL) = NULL;
+static void hook_viewDidMoveToWindow(UIView *self, SEL _cmd) {
+    if (orig_viewDidMoveToWindow) orig_viewDidMoveToWindow(self, _cmd);
+    if ([LPConfig shared].hidePopupsAndTips) {
+        NSString *clsName = NSStringFromClass([self class]);
+        if ([sBlockedTipViewClasses containsObject:clsName]) {
+            self.hidden = YES;
+            self.alpha = 0.0;
+            self.userInteractionEnabled = NO;
+        }
+    }
+}
+
+static void (*orig_labelSetText)(id, SEL, NSString *) = NULL;
+static void hook_labelSetText(UILabel *self, SEL _cmd, NSString *text) {
+    if ([LPConfig shared].maskProfileContacts && text.length >= 5) {
+        UIViewController *owner = LTOwningVC(self);
+        if (owner && [sMaskedProfileVCClasses containsObject:NSStringFromClass([owner class])]) {
+            text = LPMaskContactText(text);
+        }
+    }
+    if (orig_labelSetText) orig_labelSetText(self, _cmd, text);
+}
+
+static void (*orig_playerSetMuted)(id, SEL, BOOL) = NULL;
+static void hook_playerSetMuted(AVPlayer *self, SEL _cmd, BOOL muted) {
+    if ([LPConfig shared].historyVideoUnmutedByDefault && muted) {
+        UIViewController *top = LTTopVC(LTActiveWindow());
+        NSString *tn = top ? NSStringFromClass([top class]) : @"";
+        if ([tn containsString:@"History"] || [tn containsString:@"Home"]) {
+            muted = NO;
+        }
+    }
+    if (orig_playerSetMuted) orig_playerSetMuted(self, _cmd, muted);
+}
+
+static void (*orig_camViewDidAppear)(id, SEL, BOOL) = NULL;
+static void hook_camViewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
+    if (orig_camViewDidAppear) orig_camViewDidAppear(self, _cmd, animated);
+    sCameraVC = self;
+    [[LPVolumeObserver shared] start];
+}
+
+static const void *kLPAttachedKey = &kLPAttachedKey;
+static void (*orig_histCellLayout)(id, SEL) = NULL;
+static void hook_histCellLayout(UIView *self, SEL _cmd) {
+    if (orig_histCellLayout) orig_histCellLayout(self, _cmd);
+
+    if ([LPConfig shared].enableDoubleTapLike && !objc_getAssociatedObject(self, kLPAttachedKey)) {
+        UIView *imgContainer = LPIvarObject(self, "imageViewContainer") ?: LPIvarObject(self, "imageView");
+        if (imgContainer) {
+            UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:[LPInteractionProxy shared] action:@selector(handleDoubleTapLike:)];
+            dt.numberOfTapsRequired = 2;
+            [imgContainer addGestureRecognizer:dt];
+            objc_setAssociatedObject(self, kLPAttachedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+
+    if ([LPConfig shared].showUploadFailureBanner) {
+        UIView *retryView = LPIvarObject(self, "retryView");
+        if ([retryView isKindOfClass:[UIView class]] && !retryView.hidden && retryView.alpha > 0.1 && retryView.window) {
+            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+            if (now - sLastFailureBannerTime > 6.0) {
+                sLastFailureBannerTime = now;
+                LPShowBanner(@"Moment upload failed — tap Retry on the card", nil);
+            }
+        }
+    }
+
+    UIImageView *iv = LPIvarObject(self, "imageView");
+    UILabel *nameLbl = LPIvarObject(self, "nameLabel");
+    if ([iv isKindOfClass:[UIImageView class]] && iv.image) {
+        NSString *mid = LPIvarObject(self, "md5") ?: LPIvarObject(self, "id");
+        if ([mid isKindOfClass:[NSString class]] && mid.length > 0) {
+            [LPArchive archiveSnapshotImage:iv.image
+                                    caption:nil
+                                     author:([nameLbl isKindOfClass:[UILabel class]] ? nameLbl.text : nil)
+                                   momentID:mid];
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// 6. Brightness boost, Pocket lock, Privacy shield, App lock
+// ------------------------------------------------------------
+static CGFloat gSavedBrightness = -1.0;
+static void LTSyncBrightness(BOOL active) {
+    if (LTPref(kPrefFullBrightness, NO) && active) {
+        if (gSavedBrightness < 0) gSavedBrightness = [UIScreen mainScreen].brightness;
+        [UIScreen mainScreen].brightness = 1.0;
+    } else if (gSavedBrightness >= 0) {
+        [UIScreen mainScreen].brightness = gSavedBrightness;
+        gSavedBrightness = -1.0;
+    }
+}
+
+static UIView *gPocketOverlay = nil;
+static void LTSyncPocketState(void) {
+    BOOL enabled = LTPref(kPrefPocketLock, NO);
+    [UIDevice currentDevice].proximityMonitoringEnabled = enabled;
+    BOOL covered = enabled && [UIDevice currentDevice].proximityState;
+    if (covered) {
+        UIWindow *w = LTActiveWindow();
+        if (!w) return;
+        if (!gPocketOverlay) {
+            gPocketOverlay = [[UIView alloc] initWithFrame:w.bounds];
+            gPocketOverlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.92];
+            gPocketOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            UILabel *lbl = [[UILabel alloc] init];
+            lbl.text = @"Pocket Touch Lock Active";
+            lbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.8];
+            lbl.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+            [lbl sizeToFit];
+            lbl.center = CGPointMake(CGRectGetMidX(gPocketOverlay.bounds), CGRectGetMidY(gPocketOverlay.bounds));
+            lbl.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+            [gPocketOverlay addSubview:lbl];
+        }
+        gPocketOverlay.frame = w.bounds;
+        if (gPocketOverlay.superview != w) [w addSubview:gPocketOverlay];
+        [w bringSubviewToFront:gPocketOverlay];
+    } else {
+        [gPocketOverlay removeFromSuperview];
+    }
+}
+
+static UIVisualEffectView *gPrivacyOverlay = nil;
+static void LTShowPrivacyOverlay(BOOL show) {
+    if (show && LTPref(kPrefPrivacyShield, NO)) {
+        UIWindow *w = LTActiveWindow();
+        if (!w) return;
+        if (!gPrivacyOverlay) {
+            UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterialDark];
+            gPrivacyOverlay = [[UIVisualEffectView alloc] initWithEffect:blur];
+            gPrivacyOverlay.frame = w.bounds;
+            gPrivacyOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        }
+        gPrivacyOverlay.frame = w.bounds;
+        if (gPrivacyOverlay.superview != w) [w addSubview:gPrivacyOverlay];
+        [w bringSubviewToFront:gPrivacyOverlay];
+    } else {
+        [gPrivacyOverlay removeFromSuperview];
+    }
+}
+
+static UIVisualEffectView *gLockOverlay = nil;
+static BOOL gIsLocked = NO;
+static void LTTriggerAuth(void);
+
+@interface LTLockHelper : NSObject
++ (instancetype)shared;
+- (void)unlockTapped;
+@end
+@implementation LTLockHelper
++ (instancetype)shared {
+    static LTLockHelper *inst;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [LTLockHelper new]; });
+    return inst;
+}
+- (void)unlockTapped { LTTriggerAuth(); }
+@end
+
+static void LTShowLockOverlay(BOOL show) {
+    UIWindow *w = LTActiveWindow();
+    if (show && w) {
+        gIsLocked = YES;
+        if (!gLockOverlay) {
+            UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+            gLockOverlay = [[UIVisualEffectView alloc] initWithEffect:blur];
+            gLockOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+            [btn setTitle:@"Unlock Locket" forState:UIControlStateNormal];
+            btn.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+            btn.frame = CGRectMake(0, 0, 180, 46);
+            btn.center = CGPointMake(CGRectGetMidX(w.bounds), CGRectGetMidY(w.bounds));
+            btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+            [btn addTarget:[LTLockHelper shared] action:@selector(unlockTapped) forControlEvents:UIControlEventTouchUpInside];
+            [gLockOverlay.contentView addSubview:btn];
+        }
+        gLockOverlay.frame = w.bounds;
+        if (gLockOverlay.superview != w) [w addSubview:gLockOverlay];
+        [w bringSubviewToFront:gLockOverlay];
+    } else {
+        gIsLocked = NO;
+        [gLockOverlay removeFromSuperview];
+    }
+}
+
+static void LTTriggerAuth(void) {
+    if (!LTPref(kPrefAppLock, NO)) {
+        LTShowLockOverlay(NO);
+        return;
+    }
+    LAContext *ctx = [LAContext new];
+    NSError *err = nil;
+    if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err]) {
+        LTShowLockOverlay(NO);
+        return;
+    }
+    LTShowLockOverlay(YES);
+    [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthentication
+        localizedReason:@"Unlock Locket"
+                  reply:^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (success) LTShowLockOverlay(NO);
+        });
+    }];
+}
+
+// ------------------------------------------------------------
+// 7. Local Tools: Offline Caption Phrases & Friend Nicknames
+// ------------------------------------------------------------
+@interface LTCaptionsVC : UITableViewController
+@property (nonatomic, strong) NSMutableArray<NSString *> *phrases;
+@end
+
+@implementation LTCaptionsVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Caption Phrases";
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:kPrefCaptionPhrases];
+    self.phrases = saved ? [saved mutableCopy] : [NSMutableArray array];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addPhrase)];
+}
+- (void)save { [[NSUserDefaults standardUserDefaults] setObject:self.phrases forKey:kPrefCaptionPhrases]; }
+- (void)addPhrase {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"New Caption Phrase" message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Write phrase..."; }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *t = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length) { [self.phrases addObject:t]; [self save]; [self.tableView reloadData]; }
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+- (NSString *)batteryTimeStamp {
+    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+    float lvl = [UIDevice currentDevice].batteryLevel;
+    NSString *batt = (lvl >= 0) ? [NSString stringWithFormat:@"%d%%", (int)round(lvl * 100)] : @"N/A";
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"HH:mm";
+    return [NSString stringWithFormat:@"%@ • %@", [df stringFromDate:[NSDate date]], batt];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 2; }
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+    return s == 0 ? @"Quick Stamp (tap to copy)" : @"Saved Phrases (tap to copy, swipe to delete)";
+}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+    return s == 0 ? 1 : self.phrases.count;
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    c.textLabel.text = ip.section == 0 ? [self batteryTimeStamp] : self.phrases[ip.row];
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    NSString *txt = ip.section == 0 ? [self batteryTimeStamp] : self.phrases[ip.row];
+    [UIPasteboard generalPasteboard].string = txt;
+    UIAlertController *ok = [UIAlertController alertControllerWithTitle:@"Copied" message:txt preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:ok animated:YES completion:^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [ok dismissViewControllerAnimated:YES completion:nil];
+        });
+    }];
+}
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip { return ip.section == 1; }
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)st forRowAtIndexPath:(NSIndexPath *)ip {
+    if (st == UITableViewCellEditingStyleDelete) {
+        [self.phrases removeObjectAtIndex:ip.row];
+        [self save];
+        [tv deleteRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationAutomatic];
+    }
+}
+@end
+
+@interface LTFriendBookVC : UITableViewController
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *book;
+@property (nonatomic, strong) NSArray<NSString *> *keys;
+@end
+
+@implementation LTFriendBookVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Friend Nicknames";
+    NSDictionary *saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefFriendBooks];
+    self.book = saved ? [saved mutableCopy] : [NSMutableDictionary dictionary];
+    [self refreshKeys];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addEntry)];
+}
+- (void)refreshKeys {
+    self.keys = [[self.book allKeys] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+}
+- (void)save { [[NSUserDefaults standardUserDefaults] setObject:self.book forKey:kPrefFriendBooks]; }
+- (void)addEntry {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Add Nickname" message:@"Saved locally in LocketTools" preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Username (e.g. @alex)"; }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Nickname"; }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *u = [ac.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *n = [ac.textFields[1].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (u.length && n.length) {
+            self.book[u] = n;
+            [self save];
+            [self refreshKeys];
+            [self.tableView reloadData];
+        }
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return self.keys.count; }
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    NSString *k = self.keys[ip.row];
+    c.textLabel.text = k;
+    c.detailTextLabel.text = self.book[k];
+    return c;
+}
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)st forRowAtIndexPath:(NSIndexPath *)ip {
+    if (st == UITableViewCellEditingStyleDelete) {
+        [self.book removeObjectForKey:self.keys[ip.row]];
+        [self save];
+        [self refreshKeys];
+        [tv deleteRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationAutomatic];
+    }
+}
+@end
+
+// ------------------------------------------------------------
+// 8. Unified In-App Settings Sheet (3-finger long-press 0.5s)
+// ------------------------------------------------------------
+@interface LTSettingsVC : UITableViewController
+@property (nonatomic, strong) NSArray<NSDictionary *> *sections;
+@end
+
+@implementation LTSettingsVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"LocketTools";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                             target:self
+                             action:@selector(closeSelf)];
+    self.sections = @[
+        @{@"title": @"Camera & Capture", @"rows": @[
+            @{@"type": @"toggle", @"title": @"Camera 3x3 Grid Overlay",       @"key": kPrefCamGrid,        @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Camera Level Line",             @"key": kPrefCamLevel,       @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Default to Back Camera",        @"key": kPrefBackCam,        @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Camera Torch Hold",             @"key": kPrefTorchHold,      @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Full Photo Fit (Aspect)",       @"key": kPrefFullPhotoFit,   @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Full-Screen Brightness",        @"key": kPrefFullBrightness, @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Pocket Touch Lock",             @"key": kPrefPocketLock,     @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Auto-Save Captured Photos",     @"key": kPrefAutoSave,       @"def": @NO},
+            @{@"type": @"cycle",  @"title": @"JPEG Capture Quality",          @"key": kPrefJpegQualityIdx},
+            @{@"type": @"cycle",  @"title": @"Volume Button Action",          @"key": @"LP_VolumeMode"},
+        ]},
+        @{@"title": @"Appearance & Quality of Life", @"rows": @[
+            @{@"type": @"toggle", @"title": @"Keep Screen Awake",             @"key": kPrefKeepAwake,      @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Pure Black OLED Background",    @"key": kPrefPureBlackOLED,  @"def": @NO},
+            @{@"type": @"cycle",  @"title": @"Custom Accent Color",           @"key": kPrefAccentIdx},
+            @{@"type": @"toggle", @"title": @"Mute Touch Haptics",            @"key": kPrefMuteHaptics,    @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Lock Portrait Orientation",     @"key": kPrefPortraitLock,   @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Hide Review Prompts",           @"key": kPrefHideReview,     @"def": @YES},
+            @{@"type": @"toggle", @"title": @"Force 120 Hz / ProMotion",      @"key": @"LP_Force120Hz"},
+            @{@"type": @"toggle", @"title": @"Hide Popups, Tips & Banners",   @"key": @"LP_HidePopups"},
+            @{@"type": @"toggle", @"title": @"Hide Gold / Referral Prompts",  @"key": @"LP_HidePaywall"},
+            @{@"type": @"toggle", @"title": @"Double-Tap Like in History",    @"key": @"LP_DoubleTapLike"},
+            @{@"type": @"toggle", @"title": @"Unmute History Videos",         @"key": @"LP_UnmuteHistory"},
+            @{@"type": @"toggle", @"title": @"Upload Failure Notice Banner",  @"key": @"LP_UploadBanner"},
+        ]},
+        @{@"title": @"Privacy & Security", @"rows": @[
+            @{@"type": @"toggle", @"title": @"Block Ad & Analytics Hosts",    @"key": kPrefBlockAds,       @"def": @YES},
+            @{@"type": @"toggle", @"title": @"Local App Lock (Face ID)",      @"key": kPrefAppLock,        @"def": @NO},
+            @{@"type": @"toggle", @"title": @"App-Switcher Privacy Shield",   @"key": kPrefPrivacyShield,  @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Hide Notification Previews",    @"key": kPrefNotifPrivacy,   @"def": @NO},
+            @{@"type": @"toggle", @"title": @"Mask Profile Contact Info",     @"key": @"LP_MaskContacts"},
+            @{@"type": @"toggle", @"title": @"Ghost Mode (Block Read/View)",  @"key": @"LP_GhostMode"},
+        ]},
+        @{@"title": @"Local Tools", @"rows": @[
+            @{@"type": @"push", @"title": @"Offline Caption Phrases",                      @"target": @"captions"},
+            @{@"type": @"push", @"title": @"Friend Nicknames",                             @"target": @"friends"},
+            @{@"type": @"push", @"title": @"Media Studio (Square / Trim / Still / Strip)", @"target": @"media"},
+            @{@"type": @"push", @"title": @"History Hub (Search / Saved / Friends / ZIP)", @"target": @"history"},
+        ]},
+    ];
+}
+- (void)closeSelf { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return self.sections.count; }
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return self.sections[s][@"title"]; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return [self.sections[s][@"rows"] count]; }
+
+- (BOOL)boolValueForItem:(NSDictionary *)item {
+    NSString *key = item[@"key"];
+    LPConfig *c = [LPConfig shared];
+    if ([key isEqualToString:@"LP_Force120Hz"])    return c.force120Hz;
+    if ([key isEqualToString:@"LP_HidePopups"])    return c.hidePopupsAndTips;
+    if ([key isEqualToString:@"LP_HidePaywall"])   return c.hidePaywallPrompts;
+    if ([key isEqualToString:@"LP_DoubleTapLike"]) return c.enableDoubleTapLike;
+    if ([key isEqualToString:@"LP_UnmuteHistory"]) return c.historyVideoUnmutedByDefault;
+    if ([key isEqualToString:@"LP_UploadBanner"])  return c.showUploadFailureBanner;
+    if ([key isEqualToString:@"LP_MaskContacts"])  return c.maskProfileContacts;
+    if ([key isEqualToString:@"LP_GhostMode"])     return c.ghostModeEnabled;
+    return LTPref(key, [item[@"def"] boolValue]);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    NSDictionary *item = self.sections[ip.section][@"rows"][ip.row];
+    NSString *type = item[@"type"];
+    if ([type isEqualToString:@"toggle"]) {
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        c.textLabel.text = item[@"title"];
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *sw = [UISwitch new];
+        sw.tag = ip.section * 100 + ip.row;
+        sw.on = [self boolValueForItem:item];
+        [sw addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
+        c.accessoryView = sw;
+        return c;
+    } else if ([type isEqualToString:@"cycle"]) {
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        c.textLabel.text = item[@"title"];
+        NSString *key = item[@"key"];
+        if ([key isEqualToString:kPrefJpegQualityIdx]) {
+            NSInteger idx = LTIntPref(key, 0);
+            NSArray *names = LTJpegQualityNames();
+            c.detailTextLabel.text = names[idx % names.count];
+        } else if ([key isEqualToString:@"LP_VolumeMode"]) {
+            NSArray *names = LTVolumeModeNames();
+            NSInteger idx = MAX(0, MIN((NSInteger)names.count - 1, [LPConfig shared].volumeMode));
+            c.detailTextLabel.text = names[idx];
+        } else {
+            NSInteger idx = LTIntPref(key, 0);
+            NSArray *names = LTAccentNames();
+            c.detailTextLabel.text = names[idx % names.count];
+        }
+        return c;
+    } else {
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        c.textLabel.text = item[@"title"];
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return c;
+    }
+}
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    NSDictionary *item = self.sections[ip.section][@"rows"][ip.row];
+    NSString *type = item[@"type"];
+    if ([type isEqualToString:@"cycle"]) {
+        NSString *key = item[@"key"];
+        if ([key isEqualToString:@"LP_VolumeMode"]) {
+            LPConfig *c = [LPConfig shared];
+            c.volumeMode = (c.volumeMode + 1) % 3;
+        } else {
+            NSInteger count = [key isEqualToString:kPrefJpegQualityIdx] ? LTJpegQualityNames().count : LTAccentNames().count;
+            NSInteger next = (LTIntPref(key, 0) + 1) % count;
+            LTSetIntPref(key, next);
+            if ([key isEqualToString:kPrefAccentIdx]) LTApplyAllWindowAppearance();
+        }
+        [tv reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
+    } else if ([type isEqualToString:@"push"]) {
+        NSString *target = item[@"target"];
+        if ([target isEqualToString:@"captions"]) {
+            [self.navigationController pushViewController:[[LTCaptionsVC alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
+        } else if ([target isEqualToString:@"friends"]) {
+            [self.navigationController pushViewController:[[LTFriendBookVC alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
+        } else if ([target isEqualToString:@"media"]) {
+            [LPMediaTools presentMediaStudioFromViewController:self];
+        } else if ([target isEqualToString:@"history"]) {
+            [LPArchive presentHistoryHubFromViewController:self];
+        }
+    }
+}
+
+- (void)toggled:(UISwitch *)sw {
+    NSInteger s = sw.tag / 100;
+    NSInteger r = sw.tag % 100;
+    NSDictionary *item = self.sections[s][@"rows"][r];
+    NSString *key = item[@"key"];
+    LPConfig *c = [LPConfig shared];
+
+    if ([key isEqualToString:@"LP_Force120Hz"])         { c.force120Hz = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_HidePopups"])         { c.hidePopupsAndTips = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_HidePaywall"])        { c.hidePaywallPrompts = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_DoubleTapLike"])      { c.enableDoubleTapLike = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_UnmuteHistory"])      { c.historyVideoUnmutedByDefault = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_UploadBanner"])       { c.showUploadFailureBanner = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_MaskContacts"])       { c.maskProfileContacts = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_GhostMode"])          { c.ghostModeEnabled = sw.isOn; return; }
+
+    LTSetPref(key, sw.isOn);
+
+    if ([key isEqualToString:kPrefKeepAwake]) {
+        [UIApplication sharedApplication].idleTimerDisabled = sw.isOn;
+    } else if ([key isEqualToString:kPrefCamLevel]) {
+        [[LTLevelTracker shared] syncState];
+    } else if ([key isEqualToString:kPrefTorchHold]) {
+        LTApplyTorch(sw.isOn);
+    } else if ([key isEqualToString:kPrefFullBrightness]) {
+        LTSyncBrightness(YES);
+    } else if ([key isEqualToString:kPrefPocketLock]) {
+        LTSyncPocketState();
+    } else if ([key isEqualToString:kPrefPureBlackOLED]) {
+        LTApplyAllWindowAppearance();
+    }
+}
+@end
+
+// ------------------------------------------------------------
+// 9. Gesture attachment (3-finger long-press 0.5s)
+// ------------------------------------------------------------
+@interface LTGestureTarget : NSObject <UIGestureRecognizerDelegate>
++ (instancetype)shared;
+- (void)openSettings:(UIGestureRecognizer *)gr;
+@end
+
+@implementation LTGestureTarget
++ (instancetype)shared {
+    static LTGestureTarget *inst;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [LTGestureTarget new]; });
+    return inst;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+- (void)openSettings:(UIGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    if (gIsLocked) return;
+    UIWindow *win = gr.view.window ?: ([gr.view isKindOfClass:[UIWindow class]] ? (UIWindow *)gr.view : nil);
+    UIViewController *top = LTTopVC(win);
+    if (!top) return;
+    if ([top isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)top;
+        if ([nav.topViewController isKindOfClass:[LTSettingsVC class]]) return;
+    }
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:[[LTSettingsVC alloc] initWithStyle:UITableViewStyleInsetGrouped]];
+    [top presentViewController:nav animated:YES completion:nil];
+}
+@end
+
+static void LTAttachGesture(UIWindow *window) {
+    if (!window) return;
+    static const void *kKey = &kKey;
+    if (objc_getAssociatedObject(window, kKey)) return;
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:[LTGestureTarget shared]
+                action:@selector(openSettings:)];
+    lp.numberOfTouchesRequired = 3;
+    lp.minimumPressDuration = 0.5;
+    lp.cancelsTouchesInView = NO;
+    lp.delaysTouchesBegan = NO;
+    lp.delegate = [LTGestureTarget shared];
+    [window addGestureRecognizer:lp];
+    objc_setAssociatedObject(window, kKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void LTAttachAllWindows(void) {
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                LTAttachGesture(w);
+                LTApplyWindowAppearance(w);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// 10. Constructor
+// ------------------------------------------------------------
+__attribute__((constructor))
+static void LocketToolsInit(void) {
+    sBlockedPopupClasses = [NSSet setWithArray:@[
+        @"_TtC10AppFeature40BirthdaySharingPromptSheetViewController",
+        @"_TtC10AppFeature40FeatureDiscoveryPopupSheetViewController",
+        @"_TtC10AppFeature46RollcallHistoryFeaturePopupSheetViewController",
+        @"_TtC6Camera33StreakRestorePromptViewController"
+    ]];
+    sBlockedPaywallClasses = [NSSet setWithArray:@[
+        @"_TtC10AppFeature40LocketGoldPromoPromptSheetViewController",
+        @"_TtC10AppFeature41RewardedReferralsPopupSheetViewController",
+        @"_TtC10AppFeature40AmbassadorInvitePopupSheetViewController"
+    ]];
+    sBlockedTipViewClasses = [NSSet setWithArray:@[
+        @"_TtC6Camera14CaptureToolTip",
+        @"_TtC8Overlays25CaptionInteractionTipView",
+        @"_TtC10AppFeature32FeatureDiscoveryPopupContentView"
+    ]];
+    sMaskedProfileVCClasses = [NSSet setWithArray:@[
+        @"_TtC15SettingsFeature31SettingsMenuSheetViewController",
+        @"_TtC15SettingsFeature30EditEmailAddressViewController",
+        @"_TtC15SettingsFeature28UserDataExportViewController",
+        @"_TtC14JournalFeature27ProfileMenuV2ViewController"
+    ]];
+
+    [LPConfig shared];
+
+    // Network: telemetry/ad host blocker & Ghost Mode
+    [NSURLProtocol registerClass:[LTBlockURLProtocol class]];
+    Class cfg = objc_getClass("NSURLSessionConfiguration");
+    if (cfg) {
+        SwizzleClass(cfg, @selector(defaultSessionConfiguration), (IMP)hook_defaultCfg, &orig_defaultCfg);
+        SwizzleClass(cfg, @selector(ephemeralSessionConfiguration), (IMP)hook_ephemeralCfg, &orig_ephemeralCfg);
+    }
+    LPSwizzleInstance(objc_getClass("NSURLSession"), @selector(dataTaskWithRequest:completionHandler:), (IMP)hook_dataTaskWithReq, (IMP *)&orig_dataTaskWithReq);
+
+    // Review prompt suppression
+    if (LTPref(kPrefHideReview, YES)) {
+        Class sk = objc_getClass("SKStoreReviewController");
+        if (sk) {
+            SwizzleClass(sk, @selector(requestReview), (IMP)hook_noopReview, NULL);
+            SwizzleClass(sk, @selector(requestReviewInScene:), (IMP)hook_noopReviewScene, NULL);
+        }
+    }
+
+    // Haptics
+    Class imp = objc_getClass("UIImpactFeedbackGenerator");
+    if (imp) {
+        LPSwizzleInstance(imp, @selector(impactOccurred), (IMP)hook_impact, &orig_impact);
+        LPSwizzleInstance(imp, @selector(impactOccurredWithIntensity:), (IMP)hook_impactInt, &orig_impactInt);
+    }
+    LPSwizzleInstance(objc_getClass("UINotificationFeedbackGenerator"), @selector(notificationOccurred:), (IMP)hook_notifHaptic, &orig_notifHaptic);
+    LPSwizzleInstance(objc_getClass("UISelectionFeedbackGenerator"), @selector(selectionChanged), (IMP)hook_selHaptic, &orig_selHaptic);
+
+    // Orientation & Notification privacy
+    LPSwizzleInstance(objc_getClass("UIViewController"), @selector(supportedInterfaceOrientations), (IMP)hook_orient, &orig_orient);
+    LPSwizzleInstance(objc_getClass("UNMutableNotificationContent"), @selector(setBody:), (IMP)hook_setNotifBody, &orig_setNotifBody);
+
+    // Camera hooks (LocketTools)
+    Class dev = objc_getClass("AVCaptureDevice");
+    if (dev) SwizzleClass(dev, @selector(defaultDeviceWithDeviceType:mediaType:position:), (IMP)hook_defaultDev, &orig_defaultDev);
+    LPSwizzleInstance(objc_getClass("AVCaptureSession"), @selector(startRunning), (IMP)hook_startRunning, &orig_startRunning);
+    LPSwizzleInstance(objc_getClass("AVCaptureVideoPreviewLayer"), @selector(layoutSublayers), (IMP)hook_previewLayout, &orig_previewLayout);
+    LPSwizzleInstance(objc_getClass("AVCapturePhoto"), @selector(fileDataRepresentation), (IMP)hook_fileDataRep, &orig_fileDataRep);
+
+    // Display & QoL hooks (LocketPlus)
+    LPSwizzleInstance(objc_getClass("CADisplayLink"), @selector(setPreferredFramesPerSecond:), (IMP)hook_setPreferredFPS, (IMP *)&orig_setPreferredFPS);
+    if (@available(iOS 15.0, *)) {
+        LPSwizzleInstance(objc_getClass("CADisplayLink"), @selector(setPreferredFrameRateRange:), (IMP)hook_setPreferredRange, (IMP *)&orig_setPreferredRange);
+    }
+    LPSwizzleInstance(objc_getClass("UIViewController"), @selector(presentViewController:animated:completion:), (IMP)hook_presentVC, (IMP *)&orig_presentVC);
+    LPSwizzleInstance(objc_getClass("UIView"), @selector(didMoveToWindow), (IMP)hook_viewDidMoveToWindow, (IMP *)&orig_viewDidMoveToWindow);
+    LPSwizzleInstance(objc_getClass("UILabel"), @selector(setText:), (IMP)hook_labelSetText, (IMP *)&orig_labelSetText);
+    LPSwizzleInstance(objc_getClass("AVPlayer"), @selector(setMuted:), (IMP)hook_playerSetMuted, (IMP *)&orig_playerSetMuted);
+
+    // Locket-specific class hooks (LocketPlus)
+    LPSwizzleInstance(objc_getClass("_TtC6Camera20CameraViewController"), @selector(viewDidAppear:), (IMP)hook_camViewDidAppear, (IMP *)&orig_camViewDidAppear);
+    LPSwizzleInstance(objc_getClass("_TtC7History33HistoryTimelineCollectionViewCell"), @selector(layoutSubviews), (IMP)hook_histCellLayout, (IMP *)&orig_histCellLayout);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (LTPref(kPrefKeepAwake, NO)) {
+            [UIApplication sharedApplication].idleTimerDisabled = YES;
+        }
+        LTAttachAllWindows();
+        LTSyncBrightness(YES);
+        LTSyncPocketState();
+        if (LTPref(kPrefAppLock, NO)) LTTriggerAuth();
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LTAttachAllWindows();
+        });
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIDeviceProximityStateDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            LTSyncPocketState();
+        }];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            LTSyncBrightness(NO);
+            LTShowPrivacyOverlay(YES);
+        }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            if (LTPref(kPrefAppLock, NO)) LTShowLockOverlay(YES);
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            LTAttachAllWindows();
+            LTShowPrivacyOverlay(NO);
+            LTSyncBrightness(YES);
+            LTSyncPocketState();
+            if (gIsLocked && LTPref(kPrefAppLock, NO)) LTTriggerAuth();
+        }];
+        [nc addObserverForName:UISceneDidActivateNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            LTAttachAllWindows();
+        }];
+    });
+}
