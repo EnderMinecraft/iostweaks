@@ -1687,16 +1687,30 @@ static void LTSyncBrightness(BOOL active) {
 }
 
 static UIView *gPocketOverlay = nil;
+static BOOL gPocketLocked = NO;
+static void (*orig_appSendEvent)(id, SEL, UIEvent *) = NULL;
+static void hook_appSendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (gPocketLocked && event && event.type == UIEventTypeTouches) {
+        return;
+    }
+    if (orig_appSendEvent) orig_appSendEvent(self, _cmd, event);
+}
 static void LTSyncPocketState(void) {
     BOOL enabled = LTPref(kPrefPocketLock, NO);
-    [UIDevice currentDevice].proximityMonitoringEnabled = enabled;
-    BOOL covered = enabled && [UIDevice currentDevice].proximityState;
+    UIDevice *dev = [UIDevice currentDevice];
+    if (dev.isProximityMonitoringEnabled != enabled) {
+        dev.proximityMonitoringEnabled = enabled;
+    }
+    BOOL covered = enabled && dev.proximityState;
+    gPocketLocked = covered;
     if (covered) {
         UIWindow *w = LTActiveWindow();
         if (!w) return;
         if (!gPocketOverlay) {
             gPocketOverlay = [[UIView alloc] initWithFrame:w.bounds];
             gPocketOverlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.92];
+            gPocketOverlay.userInteractionEnabled = YES;
+            gPocketOverlay.exclusiveTouch = YES;
             gPocketOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             UILabel *lbl = [[UILabel alloc] init];
             lbl.text = @"Pocket Touch Lock Active";
@@ -2183,6 +2197,13 @@ static void LTTriggerAuth(void) {
         LTSyncBrightness(YES);
     } else if ([key isEqualToString:kPrefPocketLock]) {
         LTSyncPocketState();
+        if (sw.isOn) {
+            UIDevice *dev = [UIDevice currentDevice];
+            LPShowBanner([NSString stringWithFormat:@"Pocket: prox=%@ state=%d",
+                          dev.isProximityMonitoringEnabled ? @"ON" : @"OFF",
+                          dev.proximityState ? 1 : 0],
+                         [UIColor colorWithWhite:0.15 alpha:0.95]);
+        }
     } else if ([key isEqualToString:kPrefPureBlackOLED]) {
         LTApplyAllWindowAppearance();
     } else if ([key isEqualToString:kPrefBackCam]) {
@@ -2333,6 +2354,7 @@ static void LocketToolsInit(void) {
     LPSwizzleInstance(objc_getClass("UISelectionFeedbackGenerator"), @selector(selectionChanged), (IMP)hook_selHaptic, &orig_selHaptic);
 
     // Orientation & Notification privacy
+    LPSwizzleInstance(objc_getClass("UIApplication"), @selector(sendEvent:), (IMP)hook_appSendEvent, (IMP *)&orig_appSendEvent);
     LPSwizzleInstance(objc_getClass("UIViewController"), @selector(supportedInterfaceOrientations), (IMP)hook_orient, &orig_orient);
     dispatch_async(dispatch_get_main_queue(), ^{
         id appDel = [UIApplication sharedApplication].delegate;
