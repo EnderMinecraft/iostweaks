@@ -180,6 +180,28 @@ static BOOL LTIsDarkOpaqueColor(UIColor *color) {
     }
     return NO;
 }
+static BOOL LTIsOLEDEligibleView(UIView *v) {
+    if (!v) return NO;
+    return !([v isKindOfClass:[UIControl class]] ||
+             [v isKindOfClass:[UILabel class]] ||
+             [v isKindOfClass:[UIImageView class]] ||
+             [v isKindOfClass:[UITextView class]] ||
+             [v isKindOfClass:[UITextField class]] ||
+             [v.layer isKindOfClass:[AVCaptureVideoPreviewLayer class]]);
+}
+static void (*orig_viewSetBgColor)(id, SEL, UIColor *) = NULL;
+static void hook_viewSetBgColor(UIView *self, SEL _cmd, UIColor *color) {
+    if (LTPref(kPrefPureBlackOLED, NO) && color && ![color isEqual:[UIColor blackColor]] &&
+        LTIsOLEDEligibleView(self) && LTIsDarkOpaqueColor(color)) {
+        objc_setAssociatedObject(self, kLTOrigBgKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (orig_viewSetBgColor) orig_viewSetBgColor(self, _cmd, [UIColor blackColor]);
+        return;
+    }
+    if (!LTPref(kPrefPureBlackOLED, NO)) {
+        objc_setAssociatedObject(self, kLTOrigBgKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (orig_viewSetBgColor) orig_viewSetBgColor(self, _cmd, color);
+}
 static void LTApplyOLEDToViewTree(UIView *v, BOOL enable, NSInteger depth) {
     if (!v || depth > 8) return;
     BOOL isControlOrMedia = [v isKindOfClass:[UIControl class]] ||
@@ -1155,6 +1177,67 @@ static void hook_previewLayout(AVCaptureVideoPreviewLayer *self, SEL _cmd) {
     LTApplyPreviewOverlays(self);
 }
 
+static NSUInteger gLastSavedHash = 0;
+static NSMutableSet<NSString *> *sSwizzledPhotoDelegates = nil;
+static NSMutableDictionary<NSString *, NSValue *> *sOrigDidFinishMap = nil;
+static void LTSaveDataToPhotos(NSData *data);
+
+static void hook_didFinishPhoto(id self, SEL _cmd, AVCapturePhotoOutput *output, AVCapturePhoto *photo, NSError *error) {
+    NSString *clsName = NSStringFromClass([self class]);
+    NSValue *val = sOrigDidFinishMap[clsName];
+    if (val) {
+        typedef void (*OrigFn)(id, SEL, AVCapturePhotoOutput *, AVCapturePhoto *, NSError *);
+        OrigFn fn = (OrigFn)val.pointerValue;
+        if (fn) fn(self, _cmd, output, photo, error);
+    }
+    if (LTPref(kPrefAutoSave, NO) && !error && photo) {
+        NSData *data = [photo fileDataRepresentation];
+        if (!data.length) {
+            CGImageRef cg = [photo CGImageRepresentation];
+            if (cg) {
+                UIImage *img = [UIImage imageWithCGImage:cg];
+                NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
+                    ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
+                data = UIImageJPEGRepresentation(img, MAX(0.0, MIN(1.0, qPct / 100.0)));
+            }
+        }
+        if (data.length) {
+            NSUInteger sampleLen = MIN(data.length, (NSUInteger)64);
+            NSData *head = [data subdataWithRange:NSMakeRange(0, sampleLen)];
+            NSUInteger h = head.hash ^ data.length;
+            if (h != gLastSavedHash) {
+                gLastSavedHash = h;
+                LTSaveDataToPhotos(data);
+                LPShowBanner(@"Auto-saved photo", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
+            }
+        } else {
+            LPShowBanner(@"Auto-save: photo data empty", nil);
+        }
+    }
+}
+
+static void (*orig_capturePhoto)(id, SEL, AVCapturePhotoSettings *, id) = NULL;
+static void hook_capturePhoto(AVCapturePhotoOutput *self, SEL _cmd, AVCapturePhotoSettings *settings, id delegate) {
+    if (delegate) {
+        Class dc = object_getClass(delegate);
+        NSString *clsName = NSStringFromClass(dc);
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            sSwizzledPhotoDelegates = [NSMutableSet set];
+            sOrigDidFinishMap = [NSMutableDictionary dictionary];
+        });
+        SEL sel = @selector(captureOutput:didFinishProcessingPhoto:error:);
+        if (clsName && ![sSwizzledPhotoDelegates containsObject:clsName] && class_getInstanceMethod(dc, sel)) {
+            [sSwizzledPhotoDelegates addObject:clsName];
+            IMP orig = NULL;
+            if (LPSwizzleInstance(dc, sel, (IMP)hook_didFinishPhoto, &orig) && orig) {
+                sOrigDidFinishMap[clsName] = [NSValue valueWithPointer:orig];
+            }
+        }
+    }
+    if (orig_capturePhoto) orig_capturePhoto(self, _cmd, settings, delegate);
+}
+
 static void LTSaveDataToPhotos(NSData *data) {
     if (!data.length) return;
     UIImage *img = [UIImage imageWithData:data];
@@ -1186,7 +1269,6 @@ static void LTSaveDataToPhotos(NSData *data) {
     }
 }
 
-static NSUInteger gLastSavedHash = 0;
 static NSData *LTProcessPhotoData(NSData *data) {
     if (!data.length) return data;
 
@@ -2457,6 +2539,7 @@ static void LocketToolsInit(void) {
     LPSwizzleInstance(objc_getClass("UISelectionFeedbackGenerator"), @selector(selectionChanged), (IMP)hook_selHaptic, &orig_selHaptic);
 
     // Orientation & Notification privacy
+    LPSwizzleInstance(objc_getClass("UIView"), @selector(setBackgroundColor:), (IMP)hook_viewSetBgColor, (IMP *)&orig_viewSetBgColor);
     LPSwizzleInstance(objc_getClass("UIApplication"), @selector(sendEvent:), (IMP)hook_appSendEvent, (IMP *)&orig_appSendEvent);
     LPSwizzleInstance(objc_getClass("UIViewController"), @selector(supportedInterfaceOrientations), (IMP)hook_orient, &orig_orient);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2493,6 +2576,10 @@ static void LocketToolsInit(void) {
     if (photo) {
         LPSwizzleInstance(photo, @selector(fileDataRepresentation), (IMP)hook_fileDataRep, &orig_fileDataRep);
         LPSwizzleInstance(photo, @selector(fileDataRepresentationWithCustomizer:), (IMP)hook_fileDataRepCustom, &orig_fileDataRepCustom);
+    }
+    Class photoOut = objc_getClass("AVCapturePhotoOutput");
+    if (photoOut) {
+        LPSwizzleInstance(photoOut, @selector(capturePhotoWithSettings:delegate:), (IMP)hook_capturePhoto, (IMP *)&orig_capturePhoto);
     }
 
     // Display & QoL hooks (LocketPlus)
