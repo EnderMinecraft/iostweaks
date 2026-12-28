@@ -696,32 +696,78 @@ static void LTApplyTorch(BOOL enable) {
     });
 }
 
-// Back camera switch via exact flipCameraButton ivar (fallback: label scan) with retry
-static void LTAttemptInitialBackCamFlip(AVCaptureSession *session) {
-    if (!LTPref(kPrefBackCam, NO) || gBackCamOneShotDone) return;
-    BOOL isFront = NO;
-    BOOL hasVideo = NO;
+static BOOL LTSessionIsOnBackCamera(AVCaptureSession *session) {
+    if (!session) return NO;
     for (AVCaptureInput *inp in session.inputs) {
         if ([inp isKindOfClass:[AVCaptureDeviceInput class]]) {
             AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)inp;
             if ([di.device hasMediaType:AVMediaTypeVideo]) {
-                hasVideo = YES;
-                if (di.device.position == AVCaptureDevicePositionFront) {
-                    isFront = YES;
+                return (di.device.position == AVCaptureDevicePositionBack);
+            }
+        }
+    }
+    return NO;
+}
+
+static void LTSwapSessionToBackCamera(AVCaptureSession *targetSess) {
+    if (!targetSess) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        AVCaptureDeviceInput *frontInput = nil;
+        for (AVCaptureInput *inp in targetSess.inputs) {
+            if ([inp isKindOfClass:[AVCaptureDeviceInput class]]) {
+                AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)inp;
+                if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionFront) {
+                    frontInput = di;
                     break;
                 }
             }
         }
-    }
-    if (hasVideo && !isFront) {
+        if (!frontInput) return;
+        AVCaptureDevice *backDev = LTFindActiveBackCamera();
+        if (!backDev || backDev.position != AVCaptureDevicePositionBack) return;
+        NSError *err = nil;
+        AVCaptureDeviceInput *backInput = [AVCaptureDeviceInput deviceInputWithDevice:backDev error:&err];
+        if (!backInput || err) return;
+        [targetSess beginConfiguration];
+        [targetSess removeInput:frontInput];
+        if ([targetSess canAddInput:backInput]) {
+            [targetSess addInput:backInput];
+            gBackCamOneShotDone = YES;
+        } else {
+            [targetSess addInput:frontInput];
+        }
+        [targetSess commitConfiguration];
+        // Ensure back camera preview/capture connections are unmirrored
+        for (AVCaptureOutput *out in targetSess.outputs) {
+            for (AVCaptureConnection *conn in out.connections) {
+                if (conn.isVideoMirroringSupported && conn.isVideoMirrored) {
+                    conn.automaticallyAdjustsVideoMirroring = NO;
+                    conn.videoMirrored = NO;
+                }
+            }
+        }
+    });
+}
+
+// Back camera switch via exact flipCameraButton ivar (verified against session input), falling back to direct swap
+static void LTAttemptInitialBackCamFlip(AVCaptureSession *session) {
+    if (!LTPref(kPrefBackCam, NO) || gBackCamOneShotDone) return;
+    AVCaptureSession *targetSess = sActiveSession ?: session;
+    if (LTSessionIsOnBackCamera(targetSess)) {
         gBackCamOneShotDone = YES;
         return;
     }
     if (gBackCamRetryCount >= 6) return;
     gBackCamRetryCount++;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (gBackCamOneShotDone || !LTPref(kPrefBackCam, NO)) return;
+        AVCaptureSession *sess = sActiveSession ?: targetSess;
+        if (LTSessionIsOnBackCamera(sess)) {
+            gBackCamOneShotDone = YES;
+            return;
+        }
+
         UIWindow *w = LTActiveWindow();
         UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
         id flipObj = cam ? LPIvarObject(cam, "flipCameraButton") : nil;
@@ -736,41 +782,23 @@ static void LTAttemptInitialBackCamFlip(AVCaptureSession *session) {
                 fired = YES;
             }
         }
+
         if (fired) {
-            gBackCamOneShotDone = YES;
-        } else if (gBackCamRetryCount < 6) {
-            LTAttemptInitialBackCamFlip(sActiveSession ?: session);
+            // Verify after 0.45s that the session actually switched to Back (CaptureActor ignores early taps)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                AVCaptureSession *checkSess = sActiveSession ?: sess;
+                if (LTSessionIsOnBackCamera(checkSess)) {
+                    gBackCamOneShotDone = YES;
+                } else if (gBackCamRetryCount < 3) {
+                    LTAttemptInitialBackCamFlip(checkSess);
+                } else {
+                    LTSwapSessionToBackCamera(checkSess);
+                }
+            });
+        } else if (gBackCamRetryCount < 4) {
+            LTAttemptInitialBackCamFlip(sess);
         } else {
-            // Final fallback: swap active front AVCaptureDeviceInput directly to back wide-angle camera
-            AVCaptureSession *targetSess = sActiveSession ?: session;
-            if (targetSess) {
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                    AVCaptureDeviceInput *frontInput = nil;
-                    for (AVCaptureInput *inp in targetSess.inputs) {
-                        if ([inp isKindOfClass:[AVCaptureDeviceInput class]]) {
-                            AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)inp;
-                            if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionFront) {
-                                frontInput = di;
-                                break;
-                            }
-                        }
-                    }
-                    AVCaptureDevice *backDev = LTFindActiveBackCamera();
-                    if (!frontInput || !backDev || backDev.position != AVCaptureDevicePositionBack) return;
-                    NSError *err = nil;
-                    AVCaptureDeviceInput *backInput = [AVCaptureDeviceInput deviceInputWithDevice:backDev error:&err];
-                    if (!backInput || err) return;
-                    [targetSess beginConfiguration];
-                    [targetSess removeInput:frontInput];
-                    if ([targetSess canAddInput:backInput]) {
-                        [targetSess addInput:backInput];
-                        gBackCamOneShotDone = YES;
-                    } else {
-                        [targetSess addInput:frontInput];
-                    }
-                    [targetSess commitConfiguration];
-                });
-            }
+            LTSwapSessionToBackCamera(sess);
         }
     });
 }
@@ -1278,9 +1306,10 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
         LPShowBanner(diag, nil);
     }
 
-    UIImageView *heart = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"heart.fill"]];
-    heart.tintColor = [UIColor colorWithRed:1.0 green:0.25 blue:0.42 alpha:1.0];
-    heart.frame = CGRectMake(0, 0, 74, 74);
+    UILabel *heart = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 88, 88)];
+    heart.text = @"\U0001F49B";
+    heart.font = [UIFont systemFontOfSize:70];
+    heart.textAlignment = NSTextAlignmentCenter;
     heart.center = pt;
     heart.transform = CGAffineTransformMakeScale(0.3, 0.3);
     [target addSubview:heart];
@@ -1370,6 +1399,9 @@ static void hook_camViewDidAppear(UIViewController *self, SEL _cmd, BOOL animate
     if (orig_camViewDidAppear) orig_camViewDidAppear(self, _cmd, animated);
     sCameraVC = self;
     [[LPVolumeObserver shared] start];
+    if (LTPref(kPrefBackCam, NO) && !gBackCamOneShotDone && sActiveSession) {
+        LTAttemptInitialBackCamFlip(sActiveSession);
+    }
 }
 
 static NSMutableSet<NSString *> *sArchivedInSession = nil;
