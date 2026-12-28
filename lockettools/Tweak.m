@@ -400,7 +400,22 @@ static BOOL LTFiredViewOrControl(UIView *v) {
                     NSArray *targets = [gr valueForKey:@"_targets"];
                     for (id pair in targets) {
                         id target = [pair valueForKey:@"_target"];
-                        SEL action = NSSelectorFromString([[pair description] componentsSeparatedByString:@"action="].lastObject ?: @"");
+                        SEL action = NULL;
+                        Ivar aIv = class_getInstanceVariable(object_getClass(pair), "_action");
+                        if (aIv) {
+                            ptrdiff_t off = ivar_getOffset(aIv);
+                            action = *(SEL *)((uint8_t *)(__bridge void *)pair + off);
+                        }
+                        if (!action) {
+                            NSString *desc = [pair description] ?: @"";
+                            NSRange r = [desc rangeOfString:@"action="];
+                            if (r.location != NSNotFound) {
+                                NSString *after = [desc substringFromIndex:r.location + r.length];
+                                NSRange endR = [after rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@", )>"]];
+                                NSString *selStr = (endR.location != NSNotFound) ? [after substringToIndex:endR.location] : after;
+                                action = NSSelectorFromString(selStr);
+                            }
+                        }
                         if (target && action && [target respondsToSelector:action]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -1057,62 +1072,137 @@ static NSString *LTContentIDForImage(UIImage *img) {
     return [NSString stringWithFormat:@"img_%lu_%lu", (unsigned long)png.length, (unsigned long)slice.hash];
 }
 
-static BOOL LTTriggerHeartReaction(UIView *cellRoot) {
-    // 1. Prefer HistoryViewController's reactionQuickPickerView ivar (where EmojiReactionButton lives)
-    NSMutableArray<UIView *> *searchRoots = [NSMutableArray array];
-    UIViewController *vc = LTOwningVC(cellRoot);
-    while (vc) {
-        id picker = LPIvarObject(vc, "reactionQuickPickerView");
-        if ([picker isKindOfClass:[UIView class]]) [searchRoots addObject:(UIView *)picker];
-        vc = vc.parentViewController;
+static BOOL LTObjectContainsHeart(id obj) {
+    if (!obj) return NO;
+    NSString *s = nil;
+    if ([obj isKindOfClass:[NSString class]]) {
+        s = (NSString *)obj;
+    } else if ([obj isKindOfClass:[UILabel class]]) {
+        s = ((UILabel *)obj).text;
+    } else if ([obj isKindOfClass:[UIButton class]]) {
+        s = [(UIButton *)obj titleForState:UIControlStateNormal];
+    } else {
+        s = [obj description];
     }
-    UIWindow *win = LTActiveWindow();
-    if (win) [searchRoots addObject:win];
-    if (cellRoot) [searchRoots addObject:cellRoot];
+    if (!s.length) return NO;
+    NSString *low = s.lowercaseString;
+    return ([low containsString:@"heart"] || [low containsString:@"love"] ||
+            [s containsString:@"\u2764"] || [s containsString:@"\u2665"] ||
+            [s containsString:@"\U0001F495"] || [s containsString:@"\U0001F497"] ||
+            [s containsString:@"\U0001F496"] || [s containsString:@"\U0001F9E1"] ||
+            [s containsString:@"\U0001F49B"] || [s containsString:@"\U0001F49A"] ||
+            [s containsString:@"\U0001F499"] || [s containsString:@"\U0001F49C"]);
+}
 
-    UIView *firstEmojiBtn = nil;
-    for (UIView *root in searchRoots) {
-        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:root];
-        while (q.count > 0) {
-            UIView *v = q.firstObject;
-            [q removeObjectAtIndex:0];
-            if (v.hidden || v.alpha < 0.05) continue;
-
-            NSString *cls = NSStringFromClass([v class]);
-            NSString *label = (v.accessibilityLabel ?: @"").lowercaseString;
-            NSString *title = ([v isKindOfClass:[UIButton class]] ? ([(UIButton *)v titleForState:UIControlStateNormal] ?: @"") : @"").lowercaseString;
-
-            if ([cls containsString:@"EmojiReactionButton"] || [cls containsString:@"ReactionsQuickPickerView"]) {
-                if ([cls containsString:@"EmojiReactionButton"]) {
-                    if (!firstEmojiBtn) firstEmojiBtn = v;
-                    if ([label containsString:@"heart"] || [label containsString:@"love"] ||
-                        [label containsString:@"❤"] || [label containsString:@"💕"] ||
-                        [title containsString:@"❤"] || [title containsString:@"♥"]) {
-                        return LTFiredViewOrControl(v);
-                    }
-                    // Also inspect inner UILabel for heart emoji
-                    for (UIView *sub in v.subviews) {
-                        if ([sub isKindOfClass:[UILabel class]]) {
-                            NSString *t = ((UILabel *)sub).text ?: @"";
-                            if ([t containsString:@"❤"] || [t containsString:@"♥"] || [t containsString:@"💕"]) {
-                                return LTFiredViewOrControl(v);
-                            }
-                        }
-                    }
-                }
-            } else if ([v isKindOfClass:[UIButton class]]) {
-                if ([label containsString:@"heart"] || [label containsString:@"like"] || [label containsString:@"love"] ||
-                    [title containsString:@"❤"] || [title containsString:@"♡"]) {
-                    return LTFiredViewOrControl(v);
-                }
-            }
-            [q addObjectsFromArray:v.subviews];
-        }
-    }
-    if (firstEmojiBtn) {
-        return LTFiredViewOrControl(firstEmojiBtn);
+static BOOL LTViewContainsHeartRecursively(UIView *v) {
+    if (!v) return NO;
+    if (LTObjectContainsHeart(v.accessibilityLabel)) return YES;
+    if ([v isKindOfClass:[UILabel class]] && LTObjectContainsHeart(((UILabel *)v).text)) return YES;
+    if ([v isKindOfClass:[UIButton class]] && LTObjectContainsHeart([(UIButton *)v titleForState:UIControlStateNormal])) return YES;
+    id ec = LPIvarObject(v, "emojiContent");
+    if (ec && LTObjectContainsHeart(ec)) return YES;
+    for (UIView *sub in v.subviews) {
+        if (LTViewContainsHeartRecursively(sub)) return YES;
     }
     return NO;
+}
+
+static BOOL LTFiredViewOrControlForce(UIView *v) {
+    if (!v) return NO;
+    if ([v isKindOfClass:[UIControl class]]) {
+        [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return YES;
+    }
+    return LTFiredViewOrControl(v);
+}
+
+static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireOut) {
+    if (didFireOut) *didFireOut = NO;
+    UIWindow *win = LTActiveWindow();
+
+    // 1. Find ReactionsQuickPickerView (prefer HistoryViewController.reactionQuickPickerView ivar)
+    UIView *pickerView = nil;
+    UIViewController *vc = LTOwningVC(cellRoot);
+    while (vc) {
+        id p = LPIvarObject(vc, "reactionQuickPickerView");
+        if ([p isKindOfClass:[UIView class]]) { pickerView = (UIView *)p; break; }
+        vc = vc.parentViewController;
+    }
+    if (!pickerView && win) {
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:win];
+        while (q.count > 0) {
+            UIView *cur = q.firstObject;
+            [q removeObjectAtIndex:0];
+            if ([NSStringFromClass([cur class]) containsString:@"ReactionsQuickPickerView"]) {
+                pickerView = cur;
+                break;
+            }
+            [q addObjectsFromArray:cur.subviews];
+        }
+    }
+
+    // 2. Collect EmojiReactionButton candidates (prefer pickerView.reactionButtons ivar)
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    if (pickerView) {
+        id arrObj = LPIvarObject(pickerView, "reactionButtons");
+        if ([arrObj isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)arrObj) {
+                if ([item isKindOfClass:[UIView class]]) [candidates addObject:(UIView *)item];
+            }
+        }
+        // Also scan pickerView subviews for EmojiReactionButton
+        if (candidates.count == 0) {
+            NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:pickerView];
+            while (q.count > 0) {
+                UIView *cur = q.firstObject;
+                [q removeObjectAtIndex:0];
+                if ([NSStringFromClass([cur class]) containsString:@"EmojiReactionButton"]) {
+                    [candidates addObject:cur];
+                }
+                [q addObjectsFromArray:cur.subviews];
+            }
+        }
+    }
+    // Window-wide fallback scan for EmojiReactionButton
+    if (candidates.count == 0 && win) {
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:win];
+        while (q.count > 0) {
+            UIView *cur = q.firstObject;
+            [q removeObjectAtIndex:0];
+            if ([NSStringFromClass([cur class]) containsString:@"EmojiReactionButton"]) {
+                [candidates addObject:cur];
+            }
+            [q addObjectsFromArray:cur.subviews];
+        }
+    }
+
+    // 3. Pick exact heart button, else first button in reactionButtons
+    UIView *heartBtn = nil;
+    for (UIView *btn in candidates) {
+        if (LTViewContainsHeartRecursively(btn)) {
+            heartBtn = btn;
+            break;
+        }
+    }
+    if (!heartBtn && candidates.count > 0) {
+        heartBtn = candidates.firstObject;
+    }
+
+    if (heartBtn) {
+        BOOL fired = LTFiredViewOrControlForce(heartBtn);
+        if (didFireOut) *didFireOut = fired;
+        return [NSString stringWithFormat:@"DT: p=%@ n=%lu h=%@ cls=%@ fire=%@",
+                pickerView ? @"Y" : @"N",
+                (unsigned long)candidates.count,
+                heartBtn ? @"Y" : @"N",
+                NSStringFromClass([heartBtn class]),
+                fired ? @"Y" : @"N"];
+    }
+
+    return [NSString stringWithFormat:@"DT: p=%@ n=%lu vis=%@",
+            pickerView ? @"Y" : @"N",
+            (unsigned long)candidates.count,
+            (pickerView && !pickerView.hidden && pickerView.alpha > 0.05) ? @"Y" : @"N"];
 }
 
 @interface LPInteractionProxy : NSObject <UIGestureRecognizerDelegate>
@@ -1130,19 +1220,63 @@ static BOOL LTTriggerHeartReaction(UIView *cellRoot) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     return YES;
 }
+- (UIView *)historyCellForView:(UIView *)v {
+    UIView *cur = v;
+    while (cur) {
+        if ([cur isKindOfClass:[UICollectionViewCell class]]) {
+            NSString *cls = NSStringFromClass([cur class]);
+            if ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
+                [cls containsString:@"Timeline"] || [cls containsString:@"Feed"]) {
+                return cur;
+            }
+        }
+        cur = cur.superview;
+    }
+    return nil;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
+    if (![LPConfig shared].enableDoubleTapLike) return NO;
+    UIView *hit = touch.view;
+    if (!hit) return NO;
+    // Ignore taps directly on small buttons, text inputs, or the quick picker itself
+    UIView *cur = hit;
+    while (cur) {
+        if ([cur isKindOfClass:[UITextView class]] || [cur isKindOfClass:[UITextField class]]) {
+            return NO;
+        }
+        if ([cur isKindOfClass:[UIControl class]] &&
+            cur.bounds.size.width > 0 && cur.bounds.size.width < 160 &&
+            cur.bounds.size.height > 0 && cur.bounds.size.height < 160) {
+            return NO;
+        }
+        NSString *cls = NSStringFromClass([cur class]);
+        if ([cls containsString:@"ReactionsQuickPickerView"] || [cls containsString:@"EmojiReactionButton"] ||
+            [cls containsString:@"SettingsMenu"] || [cls containsString:@"CameraViewController"]) {
+            return NO;
+        }
+        cur = cur.superview;
+    }
+    return ([self historyCellForView:hit] != nil);
+}
 - (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr {
-    if (![LPConfig shared].enableDoubleTapLike) return;
+    if (![LPConfig shared].enableDoubleTapLike || gr.state != UIGestureRecognizerStateRecognized) return;
     UIView *target = gr.view;
     CGPoint pt = [gr locationInView:target];
 
+    UIView *hit = [target hitTest:pt withEvent:nil];
+    UIView *cellRoot = [self historyCellForView:hit];
+    if (!cellRoot) {
+        LPShowBanner([NSString stringWithFormat:@"DT skip: hit=%@", hit ? NSStringFromClass([hit class]) : @"nil"], nil);
+        return;
+    }
+
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
 
-    // Trigger native heart reaction via ReplyBar reactionQuickPickerView / EmojiReactionButton
-    UIView *cellRoot = target;
-    while (cellRoot && ![cellRoot isKindOfClass:[UICollectionViewCell class]]) {
-        cellRoot = cellRoot.superview;
+    BOOL sent = NO;
+    NSString *diag = LTTriggerHeartReactionWithDiag(cellRoot, &sent);
+    if (!sent) {
+        LPShowBanner(diag, nil);
     }
-    LTTriggerHeartReaction(cellRoot ?: target);
 
     UIImageView *heart = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"heart.fill"]];
     heart.tintColor = [UIColor colorWithRed:1.0 green:0.25 blue:0.42 alpha:1.0];
@@ -1299,25 +1433,7 @@ static void LTArchiveCellSnapshot(UICollectionViewCell *cell, UIImageView *expli
 static void LPHandleHistoryCell(UICollectionViewCell *cell) {
     if (!cell) return;
 
-    // 1. Attach double-tap like directly to contentView (works across ALL reused cells, never gated on cell.window)
-    if ([LPConfig shared].enableDoubleTapLike) {
-        UIView *target = cell.contentView ?: cell;
-        target.userInteractionEnabled = YES;
-        BOOL alreadyAdded = NO;
-        for (UIGestureRecognizer *gr in target.gestureRecognizers) {
-            if (gr.delegate == [LPInteractionProxy shared] && [gr isKindOfClass:[UITapGestureRecognizer class]]) {
-                alreadyAdded = YES;
-                break;
-            }
-        }
-        if (!alreadyAdded) {
-            UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:[LPInteractionProxy shared] action:@selector(handleDoubleTapLike:)];
-            dt.numberOfTapsRequired = 2;
-            dt.cancelsTouchesInView = NO;
-            dt.delegate = [LPInteractionProxy shared];
-            [target addGestureRecognizer:dt];
-        }
-    }
+    // 1. Double-tap is handled by a single window-level recognizer (never breaks on cell reuse).
 
     // 2. Upload failure notice banner
     if ([LPConfig shared].showUploadFailureBanner) {
@@ -1885,6 +2001,25 @@ static void LTAttachGesture(UIWindow *window) {
 }
 
 static void LTAttachAllWindows(void) {
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            BOOL hasDT = NO;
+            for (UIGestureRecognizer *gr in w.gestureRecognizers) {
+                if (gr.delegate == [LPInteractionProxy shared] && [gr isKindOfClass:[UITapGestureRecognizer class]]) {
+                    hasDT = YES;
+                    break;
+                }
+            }
+            if (!hasDT) {
+                UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:[LPInteractionProxy shared] action:@selector(handleDoubleTapLike:)];
+                dt.numberOfTapsRequired = 2;
+                dt.cancelsTouchesInView = NO;
+                dt.delegate = [LPInteractionProxy shared];
+                [w addGestureRecognizer:dt];
+            }
+        }
+    }
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if ([s isKindOfClass:[UIWindowScene class]]) {
             for (UIWindow *w in ((UIWindowScene *)s).windows) {
