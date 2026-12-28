@@ -821,6 +821,30 @@ static void hook_setVideoMirrored(AVCaptureConnection *self, SEL _cmd, BOOL mirr
     if (orig_setVideoMirrored) ((Fn)orig_setVideoMirrored)(self, _cmd, mirrored);
 }
 
+static IMP orig_addInput = NULL;
+static void hook_addInput(AVCaptureSession *self, SEL _cmd, AVCaptureInput *input) {
+    sActiveSession = self;
+    typedef void (*Fn)(id, SEL, AVCaptureInput *);
+    if (LTPref(kPrefBackCam, NO) && !gBackCamOneShotDone && [input isKindOfClass:[AVCaptureDeviceInput class]]) {
+        AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)input;
+        if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionFront) {
+            AVCaptureDevice *backDev = LTFindActiveBackCamera();
+            if (backDev && backDev.position == AVCaptureDevicePositionBack) {
+                NSError *err = nil;
+                AVCaptureDeviceInput *backInput = [AVCaptureDeviceInput deviceInputWithDevice:backDev error:&err];
+                if (backInput && !err) {
+                    gBackCamOneShotDone = YES;
+                    ((Fn)orig_addInput)(self, _cmd, backInput);
+                    return;
+                }
+            }
+        } else if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionBack) {
+            gBackCamOneShotDone = YES;
+        }
+    }
+    if (orig_addInput) ((Fn)orig_addInput)(self, _cmd, input);
+}
+
 static IMP orig_startRunning = NULL;
 static void hook_startRunning(AVCaptureSession *self, SEL _cmd) {
     sActiveSession = self;
@@ -2125,6 +2149,7 @@ static void LocketToolsInit(void) {
 
     // Camera hooks (LocketTools)
     LPSwizzleInstance(objc_getClass("AVCaptureConnection"), @selector(setVideoMirrored:), (IMP)hook_setVideoMirrored, (IMP *)&orig_setVideoMirrored);
+    LPSwizzleInstance(objc_getClass("AVCaptureSession"), @selector(addInput:), (IMP)hook_addInput, &orig_addInput);
     LPSwizzleInstance(objc_getClass("AVCaptureSession"), @selector(startRunning), (IMP)hook_startRunning, &orig_startRunning);
     LPSwizzleInstance(objc_getClass("AVCaptureVideoPreviewLayer"), @selector(layoutSublayers), (IMP)hook_previewLayout, &orig_previewLayout);
     Class photo = objc_getClass("AVCapturePhoto");
