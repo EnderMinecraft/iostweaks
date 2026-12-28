@@ -555,13 +555,69 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     dispatch_once(&onceToken, ^{ inst = [[LPVolumeObserver alloc] init]; });
     return inst;
 }
+static const void *kLPCapEventKey = &kLPCapEventKey;
+
+- (void)installCaptureEventInteractionOnVC:(UIViewController *)vc {
+    if (!vc || !vc.view) return;
+    if (objc_getAssociatedObject(vc.view, kLPCapEventKey)) return;
+    Class cls = objc_getClass("AVCaptureEventInteraction");
+    if (!cls) return;
+    SEL initSel = sel_registerName("initWithPrimaryEventHandler:secondaryEventHandler:");
+    if (![cls instancesRespondToSelector:initSel]) return;
+
+    __weak LPVolumeObserver *weakSelf = self;
+    void (^handleEvent)(id, BOOL) = ^(id ev, BOOL isUp) {
+        LPVolumeMode mode = [LPConfig shared].volumeMode;
+        if (mode == LPVolumeModeOff) return;
+        NSInteger phase = 0;
+        @try {
+            NSNumber *p = [ev valueForKey:@"phase"];
+            phase = p ? p.integerValue : 0;
+        } @catch (NSException *e) { phase = 0; }
+        // AVCaptureEventPhaseBegan == 0
+        if (phase != 0) return;
+
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        if (now - sLastVolumeTriggerTime < 0.25) return;
+        sLastVolumeTriggerTime = now;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (mode == LPVolumeModeCapture) {
+                [weakSelf triggerCapture];
+            } else if (mode == LPVolumeModeZoom) {
+                float step = [LPConfig shared].volumeZoomStep;
+                [weakSelf adjustZoomDelta:(isUp ? step : -step)];
+            }
+        });
+    };
+
+    void (^primary)(id) = ^(id ev) { handleEvent(ev, YES); };
+    void (^secondary)(id) = ^(id ev) { handleEvent(ev, NO); };
+
+    typedef id (*InitFn)(id, SEL, id, id);
+    id inst = [cls alloc];
+    SEL addSel = sel_registerName("addInteraction:");
+    id interaction = ((InitFn)[cls instanceMethodForSelector:initSel])(inst, initSel, primary, secondary);
+    if (interaction && [vc.view respondsToSelector:addSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [vc.view performSelector:addSel withObject:interaction];
+#pragma clang diagnostic pop
+        objc_setAssociatedObject(vc.view, kLPCapEventKey, interaction, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
 - (void)start {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *w = LTActiveWindow();
+        if (sCameraVC) {
+            [self installCaptureEventInteractionOnVC:sCameraVC];
+        }
         if (!sHiddenVolumeView) {
-            sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-1000, -1000, 100, 100)];
+            sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
             sHiddenVolumeView.alpha = 0.01;
             sHiddenVolumeView.hidden = NO;
+            sHiddenVolumeView.userInteractionEnabled = NO;
             sHiddenVolumeView.clipsToBounds = YES;
         }
         if (w && sHiddenVolumeView.superview != w) {
@@ -619,7 +675,13 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
         UIView *found = LTFindShutterInView(w, w.bounds.size.width, w.bounds.size.height, &checked);
         if (found) fired = LTFiredViewOrControl(found);
         if (!fired) {
-            LPShowBanner([NSString stringWithFormat:@"Shutter not found (%ld controls checked)", (long)checked], nil);
+            id cb = cam ? LPIvarObject(cam, "captureButton") : nil;
+            id pcb = cam ? LPIvarObject(cam, "primaryCameraButton") : nil;
+            LPShowBanner([NSString stringWithFormat:@"VolCap: cam=%@ cb=%@ pcb=%@ chk=%ld",
+                          cam ? @"Y" : @"N",
+                          cb ? NSStringFromClass([cb class]) : @"nil",
+                          pcb ? NSStringFromClass([pcb class]) : @"nil",
+                          (long)checked], nil);
             return;
         }
     }
