@@ -1238,7 +1238,6 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     if (![LPConfig shared].enableDoubleTapLike) return NO;
     UIView *hit = touch.view;
     if (!hit) return NO;
-<<<<<<< HEAD
     // Ignore taps directly on small buttons, text inputs, or the quick picker itself
     UIView *cur = hit;
     while (cur) {
@@ -1253,16 +1252,6 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
         NSString *cls = NSStringFromClass([cur class]);
         if ([cls containsString:@"ReactionsQuickPickerView"] || [cls containsString:@"EmojiReactionButton"] ||
             [cls containsString:@"SettingsMenu"] || [cls containsString:@"CameraViewController"]) {
-=======
-    // Ignore taps on buttons/controls/inputs/quick picker
-    UIView *cur = hit;
-    while (cur) {
-        if ([cur isKindOfClass:[UIControl class]] || [cur isKindOfClass:[UITextView class]] || [cur isKindOfClass:[UITextField class]]) {
-            return NO;
-        }
-        NSString *cls = NSStringFromClass([cur class]);
-        if ([cls containsString:@"ReactionsQuickPickerView"] || [cls containsString:@"EmojiReactionButton"]) {
->>>>>>> ad2adc7c4b55918b0f51c3848bfa9fc7640406ba
             return NO;
         }
         cur = cur.superview;
@@ -1276,14 +1265,10 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
 
     UIView *hit = [target hitTest:pt withEvent:nil];
     UIView *cellRoot = [self historyCellForView:hit];
-<<<<<<< HEAD
     if (!cellRoot) {
         LPShowBanner([NSString stringWithFormat:@"DT skip: hit=%@", hit ? NSStringFromClass([hit class]) : @"nil"], nil);
         return;
     }
-=======
-    if (!cellRoot) return;
->>>>>>> ad2adc7c4b55918b0f51c3848bfa9fc7640406ba
 
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
 
