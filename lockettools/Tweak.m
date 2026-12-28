@@ -905,6 +905,7 @@ static void hook_startRunning(AVCaptureSession *self, SEL _cmd) {
 static const void *kGridLayerKey  = &kGridLayerKey;
 static const void *kLevelLayerKey = &kLevelLayerKey;
 static const void *kLevelObsKey   = &kLevelObsKey;
+static const void *kLevelSnapKey  = &kLevelSnapKey;
 
 static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
     CAShapeLayer *level = objc_getAssociatedObject(layer, kLevelLayerKey);
@@ -914,7 +915,8 @@ static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
     }
     if (!level) {
         level = [CAShapeLayer layer];
-        level.lineWidth = 1.5;
+        level.lineWidth = 1.6;
+        level.lineCap = kCALineCapRound;
         level.fillColor = UIColor.clearColor.CGColor;
         level.zPosition = 9999;
         [layer addSublayer:level];
@@ -929,21 +931,68 @@ static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
         }];
         objc_setAssociatedObject(layer, kLevelObsKey, obs, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+
+    double angle = [LTLevelTracker shared].rollAngle;
+    // Nearest 90-degree cardinal axis (supports portrait 0/180 and landscape +-90)
+    double nearestIdx = round(angle / M_PI_2);
+    double nearest = nearestIdx * M_PI_2;
+    double delta = angle - nearest;
+    double absDeg = fabs(delta) * (180.0 / M_PI);
+
+    // Only show when near portrait or landscape (within 10 degrees)
+    if (absDeg > 10.0) {
+        level.hidden = YES;
+        objc_setAssociatedObject(layer, kLevelSnapKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+
+    BOOL snapped = (absDeg <= 1.2);
+    BOOL wasSnapped = [objc_getAssociatedObject(layer, kLevelSnapKey) boolValue];
+    if (snapped && !wasSnapped) {
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    }
+    objc_setAssociatedObject(layer, kLevelSnapKey, @(snapped), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
     level.hidden = NO;
     CGRect b = layer.bounds;
     level.frame = b;
-    double angle = [LTLevelTracker shared].rollAngle;
-    BOOL leveled = fabs(angle) < (2.0 * M_PI / 180.0);
-    level.strokeColor = leveled
-        ? [UIColor colorWithRed:0.2 green:0.92 blue:0.45 alpha:0.95].CGColor
-        : [UIColor colorWithWhite:1.0 alpha:0.8].CGColor;
+
     CGFloat cx = CGRectGetMidX(b), cy = CGRectGetMidY(b);
-    CGFloat halfLen = MIN(b.size.width, b.size.height) * 0.24;
-    CGFloat dx = cos(angle) * halfLen;
-    CGFloat dy = sin(angle) * halfLen;
+    CGFloat minSide = MIN(b.size.width, b.size.height);
+    CGFloat centerHalf = minSide * 0.16;
+    CGFloat gap = snapped ? 0.0 : 6.0;
+    CGFloat tickLen = MAX(14.0, minSide * 0.055);
+    CGFloat tickInner = centerHalf + gap;
+    CGFloat tickOuter = tickInner + tickLen;
+
+    // Base axis matches current cardinal orientation (horizontal in portrait, vertical in landscape)
+    double baseAngle = nearest;
+    double drawAngle = snapped ? baseAngle : (baseAngle + delta);
+
+    CGFloat bx = cos(baseAngle), by = sin(baseAngle);
+    CGFloat dx = cos(drawAngle) * centerHalf;
+    CGFloat dy = sin(drawAngle) * centerHalf;
+
+    level.strokeColor = snapped
+        ? [UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:0.98].CGColor
+        : [UIColor colorWithWhite:1.0 alpha:0.92].CGColor;
+
     UIBezierPath *p = [UIBezierPath bezierPath];
+    // Rotating center balance line
     [p moveToPoint:CGPointMake(cx - dx, cy - dy)];
     [p addLineToPoint:CGPointMake(cx + dx, cy + dy)];
+
+    // Two short fixed side reference ticks (matching native iOS Camera horizon indicator)
+    if (!snapped) {
+        [p moveToPoint:CGPointMake(cx - bx * tickOuter, cy - by * tickOuter)];
+        [p addLineToPoint:CGPointMake(cx - bx * tickInner, cy - by * tickInner)];
+        [p moveToPoint:CGPointMake(cx + bx * tickInner, cy + by * tickInner)];
+        [p addLineToPoint:CGPointMake(cx + bx * tickOuter, cy + by * tickOuter)];
+    } else {
+        // Seamlessly extend into one solid yellow level line when snapped
+        [p moveToPoint:CGPointMake(cx - bx * tickOuter, cy - by * tickOuter)];
+        [p addLineToPoint:CGPointMake(cx + bx * tickOuter, cy + by * tickOuter)];
+    }
     level.path = p.CGPath;
 }
 
