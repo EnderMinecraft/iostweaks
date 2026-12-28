@@ -1027,16 +1027,22 @@ static void LTUpdateLevelLayer(AVCaptureVideoPreviewLayer *layer) {
     level.path = p.CGPath;
 }
 
-static IMP orig_previewLayout = NULL;
-static void hook_previewLayout(AVCaptureVideoPreviewLayer *self, SEL _cmd) {
-    typedef void (*Fn)(id, SEL);
-    ((Fn)orig_previewLayout)(self, _cmd);
+static const void *kOrigGravityKey = &kOrigGravityKey;
+static NSHashTable<AVCaptureVideoPreviewLayer *> *gPreviewLayers = nil;
 
+static void LTApplyPreviewOverlays(AVCaptureVideoPreviewLayer *layer) {
+    if (!layer) return;
+    if (!objc_getAssociatedObject(layer, kOrigGravityKey) && layer.videoGravity) {
+        objc_setAssociatedObject(layer, kOrigGravityKey, layer.videoGravity, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
     if (LTPref(kPrefFullPhotoFit, NO)) {
-        self.videoGravity = AVLayerVideoGravityResizeAspect;
+        layer.videoGravity = AVLayerVideoGravityResizeAspect;
+    } else {
+        NSString *origGravity = objc_getAssociatedObject(layer, kOrigGravityKey);
+        layer.videoGravity = origGravity ?: AVLayerVideoGravityResizeAspectFill;
     }
 
-    CAShapeLayer *grid = objc_getAssociatedObject(self, kGridLayerKey);
+    CAShapeLayer *grid = objc_getAssociatedObject(layer, kGridLayerKey);
     if (LTPref(kPrefCamGrid, NO)) {
         if (!grid) {
             grid = [CAShapeLayer layer];
@@ -1044,11 +1050,11 @@ static void hook_previewLayout(AVCaptureVideoPreviewLayer *self, SEL _cmd) {
             grid.lineWidth = 0.75;
             grid.fillColor = UIColor.clearColor.CGColor;
             grid.zPosition = 9998;
-            [self addSublayer:grid];
-            objc_setAssociatedObject(self, kGridLayerKey, grid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [layer addSublayer:grid];
+            objc_setAssociatedObject(layer, kGridLayerKey, grid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         grid.hidden = NO;
-        CGRect b = self.bounds;
+        CGRect b = layer.bounds;
         grid.frame = b;
         UIBezierPath *p = [UIBezierPath bezierPath];
         CGFloat w = b.size.width, h = b.size.height;
@@ -1062,7 +1068,27 @@ static void hook_previewLayout(AVCaptureVideoPreviewLayer *self, SEL _cmd) {
     }
 
     [[LTLevelTracker shared] syncState];
-    LTUpdateLevelLayer(self);
+    LTUpdateLevelLayer(layer);
+}
+
+static void LTRefreshAllPreviewLayers(void) {
+    for (AVCaptureVideoPreviewLayer *layer in gPreviewLayers.allObjects) {
+        LTApplyPreviewOverlays(layer);
+        [layer setNeedsLayout];
+        [layer layoutIfNeeded];
+    }
+}
+
+static IMP orig_previewLayout = NULL;
+static void hook_previewLayout(AVCaptureVideoPreviewLayer *self, SEL _cmd) {
+    typedef void (*Fn)(id, SEL);
+    ((Fn)orig_previewLayout)(self, _cmd);
+
+    if (!gPreviewLayers) {
+        gPreviewLayers = [NSHashTable weakObjectsHashTable];
+    }
+    [gPreviewLayers addObject:self];
+    LTApplyPreviewOverlays(self);
 }
 
 static void LTSaveDataToPhotos(NSData *data) {
@@ -2191,6 +2217,9 @@ static void LTTriggerAuth(void) {
         [UIApplication sharedApplication].idleTimerDisabled = sw.isOn;
     } else if ([key isEqualToString:kPrefCamLevel]) {
         [[LTLevelTracker shared] syncState];
+        LTRefreshAllPreviewLayers();
+    } else if ([key isEqualToString:kPrefCamGrid] || [key isEqualToString:kPrefFullPhotoFit]) {
+        LTRefreshAllPreviewLayers();
     } else if ([key isEqualToString:kPrefTorchHold]) {
         LTApplyTorch(sw.isOn);
     } else if ([key isEqualToString:kPrefFullBrightness]) {
