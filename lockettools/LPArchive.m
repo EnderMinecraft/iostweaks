@@ -252,7 +252,12 @@ static NSData *lp_buildZipFromFiles(NSArray<NSString *> *filePaths) {
     NSString *dir = [[LPConfig mediaArchiveDirectory] stringByAppendingPathComponent:month];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
-    NSString *safeID = momentID.length > 0 ? momentID : NSUUID.UUID.UUIDString;
+    NSMutableCharacterSet *allowedID = [NSMutableCharacterSet alphanumericCharacterSet];
+    [allowedID addCharactersInString:@"-_"];
+    NSString *rawID = momentID.length > 0 ? momentID : NSUUID.UUID.UUIDString;
+    NSString *safeID = [[rawID componentsSeparatedByCharactersInSet:[allowedID invertedSet]] componentsJoinedByString:@"_"];
+    if (safeID.length == 0) safeID = NSUUID.UUID.UUIDString;
+    if (safeID.length > 80) safeID = [safeID substringToIndex:80];
     NSString *jpgPath = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.jpg", safeID]];
     if (![[NSFileManager defaultManager] fileExistsAtPath:jpgPath]) {
         NSData *jpg = UIImageJPEGRepresentation(image, 0.88);

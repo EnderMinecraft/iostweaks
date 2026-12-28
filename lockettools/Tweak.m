@@ -844,6 +844,7 @@ static void hook_setVideoMirrored(AVCaptureConnection *self, SEL _cmd, BOOL mirr
     if (orig_setVideoMirrored) ((Fn)orig_setVideoMirrored)(self, _cmd, mirrored);
 }
 
+static BOOL gDidSilentBackSwap = NO;
 static IMP orig_addInput = NULL;
 static void hook_addInput(AVCaptureSession *self, SEL _cmd, AVCaptureInput *input) {
     sActiveSession = self;
@@ -857,12 +858,25 @@ static void hook_addInput(AVCaptureSession *self, SEL _cmd, AVCaptureInput *inpu
                 AVCaptureDeviceInput *backInput = [AVCaptureDeviceInput deviceInputWithDevice:backDev error:&err];
                 if (backInput && !err) {
                     gBackCamOneShotDone = YES;
+                    gDidSilentBackSwap = YES;
                     ((Fn)orig_addInput)(self, _cmd, backInput);
+                    // Sync CaptureActor UI state to Back after session settles
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (!gDidSilentBackSwap || !LTPref(kPrefBackCam, NO)) return;
+                        gDidSilentBackSwap = NO;
+                        UIWindow *w = LTActiveWindow();
+                        UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
+                        if (!cam) return;
+                        Ivar iv = class_getInstanceVariable([cam class], "flipCameraButton");
+                        if (!iv) return;
+                        id btn = object_getIvar(cam, iv);
+                        if (btn && [btn isKindOfClass:[UIView class]]) {
+                            LTFiredViewOrControl((UIView *)btn);
+                        }
+                    });
                     return;
                 }
             }
-        } else if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionBack) {
-            gBackCamOneShotDone = YES;
         }
     }
     if (orig_addInput) ((Fn)orig_addInput)(self, _cmd, input);
@@ -2465,6 +2479,11 @@ static void LocketToolsInit(void) {
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:UIDeviceProximityStateDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             LTSyncPocketState();
+            if (LTPref(kPrefPocketLock, NO)) {
+                LPShowBanner([NSString stringWithFormat:@"Pocket notif: state=%d",
+                              [UIDevice currentDevice].proximityState ? 1 : 0],
+                             [UIColor colorWithWhite:0.15 alpha:0.95]);
+            }
         }];
         [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             LTSyncBrightness(NO);
