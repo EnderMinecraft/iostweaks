@@ -17,18 +17,27 @@ static void hook_accountStatus(id self, SEL _cmd, void (^completionHandler)(CKAc
     }
 }
 
+static NSURLSessionConfiguration *hook_bgConfig(id self, SEL _cmd, NSString *identifier) {
+    return [NSURLSessionConfiguration defaultSessionConfiguration];
+}
+
 __attribute__((constructor))
 static void LocketCKFixInit(void) {
-    Class meta = objc_getMetaClass("CKContainer");
-    Class cls = objc_getClass("CKContainer");
-    if (!cls || !meta) return;
+    Class ckCls = objc_getClass("CKContainer");
+    if (ckCls) {
+        Method m1 = class_getClassMethod(ckCls, @selector(defaultContainer));
+        if (m1) method_setImplementation(m1, (IMP)hook_nilContainer);
 
-    Method m1 = class_getClassMethod(cls, @selector(defaultContainer));
-    if (m1) method_setImplementation(m1, (IMP)hook_nilContainer);
+        Method m2 = class_getClassMethod(ckCls, @selector(containerWithIdentifier:));
+        if (m2) method_setImplementation(m2, (IMP)hook_nilContainerWithID);
 
-    Method m2 = class_getClassMethod(cls, @selector(containerWithIdentifier:));
-    if (m2) method_setImplementation(m2, (IMP)hook_nilContainerWithID);
+        Method m3 = class_getInstanceMethod(ckCls, @selector(accountStatusWithCompletionHandler:));
+        if (m3) method_setImplementation(m3, (IMP)hook_accountStatus);
+    }
 
-    Method m3 = class_getInstanceMethod(cls, @selector(accountStatusWithCompletionHandler:));
-    if (m3) method_setImplementation(m3, (IMP)hook_accountStatus);
+    Class cfgCls = objc_getClass("NSURLSessionConfiguration");
+    if (cfgCls) {
+        Method m4 = class_getClassMethod(cfgCls, @selector(backgroundSessionConfigurationWithIdentifier:));
+        if (m4) method_setImplementation(m4, (IMP)hook_bgConfig);
+    }
 }
