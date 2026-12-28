@@ -375,33 +375,84 @@ static NSTimeInterval sLastFailureBannerTime = 0;
 
 static BOOL gBackCamOneShotDone = NO;
 
-static UIControl *LTFindShutterControlInView(UIView *root, CGFloat windowHeight) {
+static UIView *LTFindShutterInView(UIView *root, CGFloat winW, CGFloat winH, NSInteger *checkedOut) {
     if (!root || root.hidden || root.alpha < 0.05) return nil;
-    UIControl *best = nil;
-    CGFloat bestArea = 0;
+    UIControl *labeledMatch = nil;
+    UIControl *geomControl = nil;
+    CGFloat bestControlArea = 0;
+    UIView *geomTapView = nil;
+    CGFloat bestTapArea = 0;
+    NSInteger checked = 0;
+
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    while (queue.count > 0) {
+        UIView *v = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if (v.hidden || v.alpha < 0.05) continue;
+
+        CGRect f = [v convertRect:v.bounds toView:root];
+        CGFloat minDim = MIN(f.size.width, f.size.height);
+        CGFloat maxDim = MAX(f.size.width, f.size.height);
+        BOOL roughlySquare = maxDim > 0 && (minDim / maxDim) > 0.70;
+        BOOL shutterSized = (minDim >= 44.0 && maxDim <= 145.0);
+        BOOL lowerCenter = (CGRectGetMidY(f) > winH * 0.48 && CGRectGetMidY(f) < winH * 0.94 &&
+                            fabs(CGRectGetMidX(f) - winW * 0.5) < winW * 0.25);
+
+        if ([v isKindOfClass:[UIControl class]] && v.userInteractionEnabled) {
+            checked++;
+            NSString *lbl = [[NSString stringWithFormat:@"%@ %@", v.accessibilityLabel ?: @"", v.accessibilityIdentifier ?: @""] lowercaseString];
+            BOOL isExcluded = ([lbl containsString:@"flip"] || [lbl containsString:@"switch"] ||
+                               [lbl containsString:@"flash"] || [lbl containsString:@"gallery"] ||
+                               [lbl containsString:@"setting"] || [lbl containsString:@"close"] ||
+                               [lbl containsString:@"history"] || [lbl containsString:@"profile"]);
+            if (!isExcluded && ([lbl containsString:@"capture"] || [lbl containsString:@"shutter"] ||
+                                [lbl containsString:@"take photo"] || [lbl containsString:@"take picture"])) {
+                labeledMatch = (UIControl *)v;
+            }
+            if (!isExcluded && roughlySquare && shutterSized && lowerCenter) {
+                CGFloat area = f.size.width * f.size.height;
+                if (area > bestControlArea) {
+                    bestControlArea = area;
+                    geomControl = (UIControl *)v;
+                }
+            }
+        } else if (roughlySquare && shutterSized && lowerCenter && v.gestureRecognizers.count > 0) {
+            for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+                if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
+                    CGFloat area = f.size.width * f.size.height;
+                    if (area > bestTapArea) {
+                        bestTapArea = area;
+                        geomTapView = v;
+                    }
+                    break;
+                }
+            }
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+    if (checkedOut) *checkedOut = checked;
+    return labeledMatch ?: geomControl ?: geomTapView;
+}
+
+static UIControl *LTFindFlipCameraButtonInView(UIView *root) {
+    if (!root || root.hidden || root.alpha < 0.05) return nil;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
     while (queue.count > 0) {
         UIView *v = queue.firstObject;
         [queue removeObjectAtIndex:0];
         if (v.hidden || v.alpha < 0.05) continue;
         if ([v isKindOfClass:[UIControl class]] && v.userInteractionEnabled) {
-            CGRect f = [v convertRect:v.bounds toView:root];
-            CGFloat minDim = MIN(f.size.width, f.size.height);
-            CGFloat maxDim = MAX(f.size.width, f.size.height);
-            BOOL roughlySquare = maxDim > 0 && (minDim / maxDim) > 0.72;
-            BOOL shutterSized = (minDim >= 52.0 && maxDim <= 130.0);
-            BOOL lowerArea = CGRectGetMidY(f) > windowHeight * 0.55;
-            if (roughlySquare && shutterSized && lowerArea) {
-                CGFloat area = f.size.width * f.size.height;
-                if (area > bestArea) {
-                    bestArea = area;
-                    best = (UIControl *)v;
-                }
+            NSString *lbl = [[NSString stringWithFormat:@"%@ %@", v.accessibilityLabel ?: @"", v.accessibilityIdentifier ?: @""] lowercaseString];
+            if ([lbl containsString:@"flip"] || [lbl containsString:@"switch camera"] ||
+                [lbl containsString:@"rotate"] || [lbl containsString:@"reverse"] ||
+                [lbl containsString:@"front camera"] || [lbl containsString:@"rear camera"] ||
+                [lbl containsString:@"back camera"]) {
+                return (UIControl *)v;
             }
         }
         [queue addObjectsFromArray:v.subviews];
     }
-    return best;
+    return nil;
 }
 
 static AVCaptureDevice *LTFindActiveBackCamera(void) {
@@ -472,18 +523,23 @@ static AVCaptureDevice *LTFindActiveBackCamera(void) {
 }
 - (void)triggerCapture {
     UIWindow *w = LTActiveWindow();
+    if (!w) return;
     UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
-    if (!cam || !cam.view.window) return;
-
-    id btn = LPIvarObject(cam, "captureButton") ?: LPIvarObject(cam, "primaryCameraButton");
-    if (![btn isKindOfClass:[UIControl class]]) {
-        btn = LTFindShutterControlInView(cam.view, w ? w.bounds.size.height : cam.view.bounds.size.height);
+    id target = nil;
+    if (cam) {
+        target = LPIvarObject(cam, "captureButton") ?: LPIvarObject(cam, "primaryCameraButton");
     }
-    if ([btn isKindOfClass:[UIControl class]]) {
-        [(UIControl *)btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+    NSInteger checked = 0;
+    if (![target isKindOfClass:[UIView class]]) {
+        target = LTFindShutterInView(w, w.bounds.size.width, w.bounds.size.height, &checked);
+    }
+    if ([target isKindOfClass:[UIControl class]]) {
+        [(UIControl *)target sendActionsForControlEvents:UIControlEventTouchUpInside];
         [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    } else if ([target isKindOfClass:[UIView class]]) {
+        LPShowBanner(@"Shutter uses tap gesture view, not UIControl", nil);
     } else {
-        LPShowBanner(@"LocketTools: shutter button not found", nil);
+        LPShowBanner([NSString stringWithFormat:@"Shutter not found (%ld controls checked)", (long)checked], nil);
     }
 }
 - (void)adjustZoomDelta:(float)delta {
@@ -535,15 +591,32 @@ static void LTApplyTorch(BOOL enable) {
     });
 }
 
-// One-shot back camera override on initial cold start only so front camera flipping still works
-static IMP orig_defaultDev = NULL;
-static AVCaptureDevice *hook_defaultDev(id self, SEL _cmd, AVCaptureDeviceType type, AVMediaType media, AVCaptureDevicePosition pos) {
-    if (LTPref(kPrefBackCam, NO) && !gBackCamOneShotDone && [media isEqualToString:AVMediaTypeVideo] && pos == AVCaptureDevicePositionFront) {
-        gBackCamOneShotDone = YES;
-        pos = AVCaptureDevicePositionBack;
+// Back camera switch via app's own flip button so internal front/back state stays in sync
+static void LTAttemptInitialBackCamFlip(AVCaptureSession *session) {
+    if (!LTPref(kPrefBackCam, NO) || gBackCamOneShotDone) return;
+    BOOL isFront = NO;
+    for (AVCaptureInput *inp in session.inputs) {
+        if ([inp isKindOfClass:[AVCaptureDeviceInput class]]) {
+            AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)inp;
+            if (di.device.position == AVCaptureDevicePositionFront) {
+                isFront = YES;
+                break;
+            }
+        }
     }
-    typedef AVCaptureDevice *(*Fn)(id, SEL, AVCaptureDeviceType, AVMediaType, AVCaptureDevicePosition);
-    return ((Fn)orig_defaultDev)(self, _cmd, type, media, pos);
+    if (!isFront) {
+        gBackCamOneShotDone = YES;
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gBackCamOneShotDone) return;
+        UIWindow *w = LTActiveWindow();
+        UIControl *flipBtn = LTFindFlipCameraButtonInView(w);
+        if (flipBtn) {
+            gBackCamOneShotDone = YES;
+            [flipBtn sendActionsForControlEvents:UIControlEventTouchUpInside];
+        }
+    });
 }
 
 // Prevent mirrored capture/preview when the active input is actually the back camera
@@ -568,6 +641,7 @@ static IMP orig_startRunning = NULL;
 static void hook_startRunning(AVCaptureSession *self, SEL _cmd) {
     typedef void (*Fn)(id, SEL);
     ((Fn)orig_startRunning)(self, _cmd);
+    LTAttemptInitialBackCamFlip(self);
     if (LTPref(kPrefTorchHold, NO)) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             LTApplyTorch(YES);
@@ -1040,7 +1114,12 @@ static void LPHandleHistoryCell(UICollectionViewCell *cell) {
             if (![sArchivedInSession containsObject:mid]) {
                 [sArchivedInSession addObject:mid];
                 UIImage *snap = iv.image;
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                static dispatch_queue_t sArchiveQueue;
+                static dispatch_once_t aqOnce;
+                dispatch_once(&aqOnce, ^{
+                    sArchiveQueue = dispatch_queue_create("com.3nderdev.lockettools.archive", DISPATCH_QUEUE_SERIAL);
+                });
+                dispatch_async(sArchiveQueue, ^{
                     [LPArchive archiveSnapshotImage:snap caption:nil author:author momentID:mid];
                 });
             }
@@ -1058,7 +1137,10 @@ static void (*orig_collCellLayout)(id, SEL) = NULL;
 static void hook_collCellLayout(UICollectionViewCell *self, SEL _cmd) {
     if (orig_collCellLayout) orig_collCellLayout(self, _cmd);
     NSString *cls = NSStringFromClass([self class]);
-    if ([cls containsString:@"HistoryTimeline"] || [cls containsString:@"MomentCell"] || [cls containsString:@"HistoryItem"]) {
+    BOOL nameMatch = ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
+                      [cls containsString:@"Timeline"] || [cls containsString:@"Feed"] ||
+                      [cls containsString:@"PhotoCell"]);
+    if (nameMatch || LTFindLargestPhotoView(self.contentView ?: self) != nil) {
         LPHandleHistoryCell(self);
     }
 }
@@ -1621,8 +1703,6 @@ static void LocketToolsInit(void) {
     LPSwizzleInstance(objc_getClass("UNMutableNotificationContent"), @selector(setBody:), (IMP)hook_setNotifBody, &orig_setNotifBody);
 
     // Camera hooks (LocketTools)
-    Class dev = objc_getClass("AVCaptureDevice");
-    if (dev) SwizzleClass(dev, @selector(defaultDeviceWithDeviceType:mediaType:position:), (IMP)hook_defaultDev, &orig_defaultDev);
     LPSwizzleInstance(objc_getClass("AVCaptureConnection"), @selector(setVideoMirrored:), (IMP)hook_setVideoMirrored, (IMP *)&orig_setVideoMirrored);
     LPSwizzleInstance(objc_getClass("AVCaptureSession"), @selector(startRunning), (IMP)hook_startRunning, &orig_startRunning);
     LPSwizzleInstance(objc_getClass("AVCaptureVideoPreviewLayer"), @selector(layoutSublayers), (IMP)hook_previewLayout, &orig_previewLayout);
@@ -1650,9 +1730,8 @@ static void LocketToolsInit(void) {
     Class histCls = objc_getClass("_TtC7History33HistoryTimelineCollectionViewCell");
     if (histCls) {
         LPSwizzleInstance(histCls, @selector(layoutSubviews), (IMP)hook_histCellLayout, (IMP *)&orig_histCellLayout);
-    } else {
-        LPSwizzleInstance(objc_getClass("UICollectionViewCell"), @selector(layoutSubviews), (IMP)hook_collCellLayout, (IMP *)&orig_collCellLayout);
     }
+    LPSwizzleInstance(objc_getClass("UICollectionViewCell"), @selector(layoutSubviews), (IMP)hook_collCellLayout, (IMP *)&orig_collCellLayout);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (LTPref(kPrefKeepAwake, NO)) {
