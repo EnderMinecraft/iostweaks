@@ -400,7 +400,22 @@ static BOOL LTFiredViewOrControl(UIView *v) {
                     NSArray *targets = [gr valueForKey:@"_targets"];
                     for (id pair in targets) {
                         id target = [pair valueForKey:@"_target"];
-                        SEL action = NSSelectorFromString([[pair description] componentsSeparatedByString:@"action="].lastObject ?: @"");
+                        SEL action = NULL;
+                        Ivar aIv = class_getInstanceVariable(object_getClass(pair), "_action");
+                        if (aIv) {
+                            ptrdiff_t off = ivar_getOffset(aIv);
+                            action = *(SEL *)((uint8_t *)(__bridge void *)pair + off);
+                        }
+                        if (!action) {
+                            NSString *desc = [pair description] ?: @"";
+                            NSRange r = [desc rangeOfString:@"action="];
+                            if (r.location != NSNotFound) {
+                                NSString *after = [desc substringFromIndex:r.location + r.length];
+                                NSRange endR = [after rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@", )>"]];
+                                NSString *selStr = (endR.location != NSNotFound) ? [after substringToIndex:endR.location] : after;
+                                action = NSSelectorFromString(selStr);
+                            }
+                        }
                         if (target && action && [target respondsToSelector:action]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -1076,29 +1091,34 @@ static BOOL LTTriggerHeartReaction(UIView *cellRoot) {
         while (q.count > 0) {
             UIView *v = q.firstObject;
             [q removeObjectAtIndex:0];
-            if (v.hidden || v.alpha < 0.05) continue;
+            if (v.hidden || v.alpha < 0.05 || !v.window) continue;
 
             NSString *cls = NSStringFromClass([v class]);
             NSString *label = (v.accessibilityLabel ?: @"").lowercaseString;
             NSString *title = ([v isKindOfClass:[UIButton class]] ? ([(UIButton *)v titleForState:UIControlStateNormal] ?: @"") : @"").lowercaseString;
 
-            if ([cls containsString:@"EmojiReactionButton"] || [cls containsString:@"ReactionsQuickPickerView"]) {
-                if ([cls containsString:@"EmojiReactionButton"]) {
-                    if (!firstEmojiBtn) firstEmojiBtn = v;
-                    if ([label containsString:@"heart"] || [label containsString:@"love"] ||
-                        [label containsString:@"❤"] || [label containsString:@"💕"] ||
-                        [title containsString:@"❤"] || [title containsString:@"♥"]) {
-                        return LTFiredViewOrControl(v);
-                    }
-                    // Also inspect inner UILabel for heart emoji
-                    for (UIView *sub in v.subviews) {
-                        if ([sub isKindOfClass:[UILabel class]]) {
-                            NSString *t = ((UILabel *)sub).text ?: @"";
-                            if ([t containsString:@"❤"] || [t containsString:@"♥"] || [t containsString:@"💕"]) {
-                                return LTFiredViewOrControl(v);
-                            }
+            if ([cls containsString:@"EmojiReactionButton"]) {
+                if (!firstEmojiBtn && v.userInteractionEnabled) firstEmojiBtn = v;
+                if ([label containsString:@"heart"] || [label containsString:@"love"] ||
+                    [label containsString:@"❤"] || [label containsString:@"♥"] ||
+                    [label containsString:@"💕"] || [label containsString:@"💗"] ||
+                    [title containsString:@"❤"] || [title containsString:@"♥"]) {
+                    return LTFiredViewOrControl(v);
+                }
+                // Recursively inspect inner UILabels for heart emoji
+                NSMutableArray<UIView *> *sq = [NSMutableArray arrayWithArray:v.subviews];
+                while (sq.count > 0) {
+                    UIView *sub = sq.firstObject;
+                    [sq removeObjectAtIndex:0];
+                    if ([sub isKindOfClass:[UILabel class]]) {
+                        NSString *t = ((UILabel *)sub).text ?: @"";
+                        if ([t containsString:@"❤"] || [t containsString:@"♥"] ||
+                            [t containsString:@"💕"] || [t containsString:@"💗"] ||
+                            [t containsString:@"💖"] || [t containsString:@"❤️"]) {
+                            return LTFiredViewOrControl(v);
                         }
                     }
+                    [sq addObjectsFromArray:sub.subviews];
                 }
             } else if ([v isKindOfClass:[UIButton class]]) {
                 if ([label containsString:@"heart"] || [label containsString:@"like"] || [label containsString:@"love"] ||
@@ -1142,7 +1162,10 @@ static BOOL LTTriggerHeartReaction(UIView *cellRoot) {
     while (cellRoot && ![cellRoot isKindOfClass:[UICollectionViewCell class]]) {
         cellRoot = cellRoot.superview;
     }
-    LTTriggerHeartReaction(cellRoot ?: target);
+    BOOL sent = LTTriggerHeartReaction(cellRoot ?: target);
+    if (!sent) {
+        LPShowBanner(@"Double-tap: no visible reaction button found", nil);
+    }
 
     UIImageView *heart = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"heart.fill"]];
     heart.tintColor = [UIColor colorWithRed:1.0 green:0.25 blue:0.42 alpha:1.0];
