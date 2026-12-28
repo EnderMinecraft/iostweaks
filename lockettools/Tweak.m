@@ -28,7 +28,7 @@ static NSString *const kPrefFullPhotoFit   = @"LT_FullPhotoFit";
 static NSString *const kPrefFullBrightness = @"LT_FullBrightness";
 static NSString *const kPrefPocketLock     = @"LT_PocketLock";
 static NSString *const kPrefAutoSave       = @"LT_AutoSave";
-static NSString *const kPrefJpegQualityIdx = @"LT_JpegQualityIdx";
+static NSString *const kPrefJpegQualityPct = @"LT_JpegQualityPct";
 static NSString *const kPrefPureBlackOLED  = @"LT_PureBlackOLED";
 static NSString *const kPrefAccentIdx      = @"LT_AccentIdx";
 static NSString *const kPrefMuteHaptics    = @"LT_MuteHaptics";
@@ -1069,16 +1069,14 @@ static NSUInteger gLastSavedHash = 0;
 static NSData *LTProcessPhotoData(NSData *data) {
     if (!data.length) return data;
 
-    NSInteger qIdx = LTIntPref(kPrefJpegQualityIdx, 0);
-    NSArray<NSNumber *> *quals = LTJpegQualities();
-    if (qIdx > 0 && qIdx < (NSInteger)quals.count) {
-        CGFloat q = quals[qIdx].doubleValue;
-        if (q > 0.0) {
-            UIImage *img = [UIImage imageWithData:data];
-            if (img) {
-                NSData *reenc = UIImageJPEGRepresentation(img, q);
-                if (reenc.length) data = reenc;
-            }
+    NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
+        ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
+    if (qPct >= 0 && qPct < 100) {
+        CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
+        UIImage *img = [UIImage imageWithData:data];
+        if (img) {
+            NSData *reenc = UIImageJPEGRepresentation(img, q);
+            if (reenc.length) data = reenc;
         }
     }
 
@@ -1900,13 +1898,13 @@ static void LTTriggerAuth(void) {
             @{@"type": @"toggle", @"title": @"Full-Screen Brightness",        @"key": kPrefFullBrightness, @"def": @NO},
             @{@"type": @"toggle", @"title": @"Pocket Touch Lock",             @"key": kPrefPocketLock,     @"def": @NO},
             @{@"type": @"toggle", @"title": @"Auto-Save Captured Photos",     @"key": kPrefAutoSave,       @"def": @NO},
-            @{@"type": @"cycle",  @"title": @"JPEG Capture Quality",          @"key": kPrefJpegQualityIdx},
-            @{@"type": @"cycle",  @"title": @"Volume Button Action",          @"key": @"LP_VolumeMode"},
+            @{@"type": @"slider", @"title": @"JPEG Capture Quality",          @"key": kPrefJpegQualityPct},
+            @{@"type": @"menu",   @"title": @"Volume Button Action",          @"key": @"LP_VolumeMode"},
         ]},
         @{@"title": @"Appearance & Quality of Life", @"rows": @[
             @{@"type": @"toggle", @"title": @"Keep Screen Awake",             @"key": kPrefKeepAwake,      @"def": @NO},
             @{@"type": @"toggle", @"title": @"Pure Black OLED Background",    @"key": kPrefPureBlackOLED,  @"def": @NO},
-            @{@"type": @"cycle",  @"title": @"Custom Accent Color",           @"key": kPrefAccentIdx},
+            @{@"type": @"menu",   @"title": @"Custom Accent Color",           @"key": kPrefAccentIdx},
             @{@"type": @"toggle", @"title": @"Mute Touch Haptics",            @"key": kPrefMuteHaptics,    @"def": @NO},
             @{@"type": @"toggle", @"title": @"Lock Portrait Orientation",     @"key": kPrefPortraitLock,   @"def": @NO},
             @{@"type": @"toggle", @"title": @"Hide Review Prompts",           @"key": kPrefHideReview,     @"def": @YES},
@@ -1937,6 +1935,16 @@ static void LTTriggerAuth(void) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return self.sections.count; }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return self.sections[s][@"title"]; }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return [self.sections[s][@"rows"] count]; }
+- (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)ip {
+    NSDictionary *item = self.sections[ip.section][@"rows"][ip.row];
+    return [item[@"type"] isEqualToString:@"slider"] ? 70.0 : UITableViewAutomaticDimension;
+}
+- (void)jpegSliderChanged:(UISlider *)sl {
+    NSInteger pct = (NSInteger)lroundf(sl.value);
+    LTSetIntPref(kPrefJpegQualityPct, pct);
+    UILabel *valLbl = [sl.superview viewWithTag:9901];
+    if (valLbl) valLbl.text = [NSString stringWithFormat:@"%ld%%", (long)pct];
+}
 
 - (BOOL)boolValueForItem:(NSDictionary *)item {
     NSString *key = item[@"key"];
@@ -1965,23 +1973,72 @@ static void LTTriggerAuth(void) {
         [sw addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
         c.accessoryView = sw;
         return c;
-    } else if ([type isEqualToString:@"cycle"]) {
-        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    } else if ([type isEqualToString:@"slider"]) {
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+        NSInteger pct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
+            ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(16, 8, tv.bounds.size.width - 100, 20)];
+        lbl.text = item[@"title"];
+        lbl.font = [UIFont systemFontOfSize:16];
+        [c.contentView addSubview:lbl];
+
+        UILabel *valLbl = [[UILabel alloc] initWithFrame:CGRectMake(tv.bounds.size.width - 84, 8, 60, 20)];
+        valLbl.text = [NSString stringWithFormat:@"%ld%%", (long)pct];
+        valLbl.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightMedium];
+        valLbl.textColor = [UIColor secondaryLabelColor];
+        valLbl.textAlignment = NSTextAlignmentRight;
+        valLbl.tag = 9901;
+        [c.contentView addSubview:valLbl];
+
+        UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(16, 34, tv.bounds.size.width - 64, 28)];
+        sl.minimumValue = 0;
+        sl.maximumValue = 100;
+        sl.value = pct;
+        sl.continuous = YES;
+        [sl addTarget:self action:@selector(jpegSliderChanged:) forControlEvents:UIControlEventValueChanged];
+        [c.contentView addSubview:sl];
+        return c;
+    } else if ([type isEqualToString:@"menu"]) {
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
         c.textLabel.text = item[@"title"];
         NSString *key = item[@"key"];
-        if ([key isEqualToString:kPrefJpegQualityIdx]) {
-            NSInteger idx = LTIntPref(key, 0);
-            NSArray *names = LTJpegQualityNames();
-            c.detailTextLabel.text = names[idx % names.count];
-        } else if ([key isEqualToString:@"LP_VolumeMode"]) {
-            NSArray *names = LTVolumeModeNames();
-            NSInteger idx = MAX(0, MIN((NSInteger)names.count - 1, [LPConfig shared].volumeMode));
-            c.detailTextLabel.text = names[idx];
-        } else {
-            NSInteger idx = LTIntPref(key, 0);
-            NSArray *names = LTAccentNames();
-            c.detailTextLabel.text = names[idx % names.count];
+
+        NSArray<NSString *> *names = [key isEqualToString:@"LP_VolumeMode"] ? LTVolumeModeNames() : LTAccentNames();
+        NSInteger curIdx = [key isEqualToString:@"LP_VolumeMode"]
+            ? MAX(0, MIN((NSInteger)names.count - 1, [LPConfig shared].volumeMode))
+            : MAX(0, MIN((NSInteger)names.count - 1, LTIntPref(kPrefAccentIdx, 0)));
+
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [btn setTitle:[NSString stringWithFormat:@"%@ ⌄", names[curIdx]] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+        [btn sizeToFit];
+        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
+
+        if (@available(iOS 14.0, *)) {
+            NSMutableArray<UIAction *> *actions = [NSMutableArray array];
+            __weak typeof(self) ws = self;
+            for (NSUInteger i = 0; i < names.count; i++) {
+                NSInteger picked = (NSInteger)i;
+                UIAction *act = [UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(UIAction * _Nonnull a) {
+                    if ([key isEqualToString:@"LP_VolumeMode"]) {
+                        LPConfig *cfg = [LPConfig shared];
+                        cfg.volumeMode = (LPVolumeMode)picked;
+                        if (cfg.volumeMode != LPVolumeModeOff) [[LPVolumeObserver shared] start];
+                    } else {
+                        LTSetIntPref(kPrefAccentIdx, picked);
+                        LTApplyAllWindowAppearance();
+                    }
+                    [ws.tableView reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
+                }];
+                act.state = (picked == curIdx) ? UIMenuElementStateOn : UIMenuElementStateOff;
+                [actions addObject:act];
+            }
+            btn.menu = [UIMenu menuWithTitle:@"" children:actions];
+            btn.showsMenuAsPrimaryAction = YES;
         }
+        c.accessoryView = btn;
         return c;
     } else {
         UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -1995,20 +2052,7 @@ static void LTTriggerAuth(void) {
     [tv deselectRowAtIndexPath:ip animated:YES];
     NSDictionary *item = self.sections[ip.section][@"rows"][ip.row];
     NSString *type = item[@"type"];
-    if ([type isEqualToString:@"cycle"]) {
-        NSString *key = item[@"key"];
-        if ([key isEqualToString:@"LP_VolumeMode"]) {
-            LPConfig *c = [LPConfig shared];
-            c.volumeMode = (c.volumeMode + 1) % 3;
-            if (c.volumeMode != LPVolumeModeOff) [[LPVolumeObserver shared] start];
-        } else {
-            NSInteger count = [key isEqualToString:kPrefJpegQualityIdx] ? LTJpegQualityNames().count : LTAccentNames().count;
-            NSInteger next = (LTIntPref(key, 0) + 1) % count;
-            LTSetIntPref(key, next);
-            if ([key isEqualToString:kPrefAccentIdx]) LTApplyAllWindowAppearance();
-        }
-        [tv reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
-    } else if ([type isEqualToString:@"push"]) {
+    if ([type isEqualToString:@"push"]) {
         NSString *target = item[@"target"];
         if ([target isEqualToString:@"captions"]) {
             [self.navigationController pushViewController:[[LTCaptionsVC alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
