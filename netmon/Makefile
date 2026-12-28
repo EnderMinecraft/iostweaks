@@ -3,10 +3,10 @@ ARCHS := arm64
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = LocketNetLog
-LocketNetLog_FILES = Tweak.m
-LocketNetLog_USE_SUBSTRATE = 0
-LocketNetLog_CFLAGS = -fobjc-arc
-LocketNetLog_FRAMEWORKS = Foundation
+TWEAK_NAME = NetMon
+NetMon_FILES = Tweak.m
+NetMon_USE_SUBSTRATE = 0
+NetMon_CFLAGS = -fobjc-arc
+NetMon_FRAMEWORKS = Foundation
 
 include $(THEOS_MAKE_PATH)/tweak.mk

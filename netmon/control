@@ -1,5 +1,5 @@
-Package: com.3nderdev.netlog
-Name: NetLog
+Package: com.3nderdev.netmon
+Name: NetMon
 Version: 1.0.0
 Architecture: iphoneos-arm
 Description: Logs NSURLSession requests, HTTP status codes, and errors to Documents/netlog.txt.
