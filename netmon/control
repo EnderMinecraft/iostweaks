@@ -1,0 +1,8 @@
+Package: com.3nderdev.netlog
+Name: NetLog
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Logs NSURLSession requests, HTTP status codes, and errors to Documents/netlog.txt.
+Maintainer: 3nderdev
+Author: 3nderdev
+Section: Tweaks
