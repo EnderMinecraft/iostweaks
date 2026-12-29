@@ -468,7 +468,11 @@ static BOOL gBackCamOneShotDone = NO;
 static BOOL LTFiredViewOrControl(UIView *v) {
     if (!v || v.hidden || v.alpha < 0.05) return NO;
     if ([v isKindOfClass:[UIControl class]]) {
-        [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+        UIControl *c = (UIControl *)v;
+        [c sendActionsForControlEvents:UIControlEventTouchDown];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+        });
         return YES;
     }
     // Check subviews for a UIControl first
@@ -482,7 +486,7 @@ static BOOL LTFiredViewOrControl(UIView *v) {
         }
         // Check tap gesture recognizers via KVC _targets
         for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
-            if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
+            if (([gr isKindOfClass:[UITapGestureRecognizer class]] || [gr isKindOfClass:[UILongPressGestureRecognizer class]]) && gr.enabled) {
                 @try {
                     NSArray *targets = [gr valueForKey:@"_targets"];
                     for (id pair in targets) {
@@ -705,22 +709,17 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
         }
     }
     if (!fired) {
-        NSInteger checked = 0;
-        UIView *found = LTFindShutterInView(w, w.bounds.size.width, w.bounds.size.height, &checked);
-        if (found) {
-            fired = LTFiredViewOrControl(found);
-            if (fired) hitSrc = @"scan";
-        }
-        if (!fired) {
-            id cb = cam ? LPIvarObject(cam, "captureButton") : nil;
-            id pcb = cam ? LPIvarObject(cam, "primaryCameraButton") : nil;
-            LPShowBanner([NSString stringWithFormat:@"VolCap: cam=%@ cb=%@ pcb=%@ chk=%ld",
-                          cam ? @"Y" : @"N",
-                          cb ? NSStringFromClass([cb class]) : @"nil",
-                          pcb ? NSStringFromClass([pcb class]) : @"nil",
-                          (long)checked], nil);
-            return;
-        }
+        id cb = cam ? LPIvarObject(cam, "captureButton") : nil;
+        id pcb = cam ? LPIvarObject(cam, "primaryCameraButton") : nil;
+        UIView *cbv = [cb isKindOfClass:[UIView class]] ? (UIView *)cb : nil;
+        NSUInteger grCnt = cbv ? cbv.gestureRecognizers.count : 0;
+        LPShowBanner([NSString stringWithFormat:@"VolCap miss: cam=%@ cb=%@ h=%d gr=%lu pcb=%@",
+                      cam ? @"Y" : @"N",
+                      cb ? NSStringFromClass([cb class]) : @"nil",
+                      cbv ? (int)cbv.hidden : -1,
+                      (unsigned long)grCnt,
+                      pcb ? NSStringFromClass([pcb class]) : @"nil"], nil);
+        return;
     }
     LPShowBanner([NSString stringWithFormat:@"VOL cap hit: %@", hitSrc],
                  [UIColor colorWithWhite:0.12 alpha:0.95]);
