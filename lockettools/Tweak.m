@@ -34,6 +34,13 @@ static NSString *const kPrefAccentIdx      = @"LT_AccentIdx";
 static NSString *const kPrefMuteHaptics    = @"LT_MuteHaptics";
 static NSString *const kPrefPortraitLock   = @"LT_PortraitLock";
 static NSString *const kPrefDebugBanners   = @"LT_DebugBanners";
+
+static BOOL gPrefPureBlackOLED = NO;
+static BOOL gPrefAutoSave      = NO;
+static BOOL gPrefCamLevel      = NO;
+static BOOL gPrefDebugBanners  = NO;
+static __weak UIView *sCachedSendControlsView  = nil;
+static __weak UIView *sCachedCapturedContainer = nil;
 static NSString *const kPrefAppLock        = @"LT_AppLock";
 static NSString *const kPrefPrivacyShield  = @"LT_PrivacyShield";
 static NSString *const kPrefNotifPrivacy   = @"LT_NotifPrivacy";
@@ -47,6 +54,12 @@ static BOOL LTPref(NSString *key, BOOL def) {
 
 static void LTSetPref(NSString *key, BOOL val) {
     [[NSUserDefaults standardUserDefaults] setBool:val forKey:key];
+}
+static void LTSyncCachedPrefs(void) {
+    gPrefPureBlackOLED = LTPref(kPrefPureBlackOLED, NO);
+    gPrefAutoSave      = LTPref(kPrefAutoSave, NO);
+    gPrefCamLevel      = LTPref(kPrefCamLevel, NO);
+    gPrefDebugBanners  = LTPref(kPrefDebugBanners, NO);
 }
 
 static NSInteger LTIntPref(NSString *key, NSInteger def) {
@@ -176,8 +189,9 @@ static BOOL LTIsDarkOpaqueColor(UIColor *color) {
     if (!color) return NO;
     UIColor *resolved = color;
     if (@available(iOS 13.0, *)) {
-        UITraitCollection *dark = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark];
-        resolved = [color resolvedColorWithTraitCollection:dark];
+        static UITraitCollection *sDarkTraits = nil;
+        if (!sDarkTraits) sDarkTraits = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark];
+        resolved = [color resolvedColorWithTraitCollection:sDarkTraits];
     }
     CGFloat w = 0, r = 0, g = 0, b = 0, a = 0;
     if ([resolved getRed:&r green:&g blue:&b alpha:&a]) {
@@ -199,14 +213,11 @@ static BOOL LTIsOLEDEligibleView(UIView *v) {
 }
 static void (*orig_viewSetBgColor)(id, SEL, UIColor *) = NULL;
 static void hook_viewSetBgColor(UIView *self, SEL _cmd, UIColor *color) {
-    if (LTPref(kPrefPureBlackOLED, NO) && color && ![color isEqual:[UIColor blackColor]] &&
+    if (gPrefPureBlackOLED && color && ![color isEqual:[UIColor blackColor]] &&
         LTIsOLEDEligibleView(self) && LTIsDarkOpaqueColor(color)) {
         objc_setAssociatedObject(self, kLTOrigBgKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (orig_viewSetBgColor) orig_viewSetBgColor(self, _cmd, [UIColor blackColor]);
         return;
-    }
-    if (!LTPref(kPrefPureBlackOLED, NO)) {
-        objc_setAssociatedObject(self, kLTOrigBgKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (orig_viewSetBgColor) orig_viewSetBgColor(self, _cmd, color);
 }
@@ -348,7 +359,7 @@ static void LPShowBanner(NSString *message, UIColor *bgColor) {
 }
 
 static void LPShowDebugBanner(NSString *message, UIColor *bgColor) {
-    if (!LTPref(kPrefDebugBanners, NO)) return;
+    if (!gPrefDebugBanners) return;
     LPShowBanner(message, bgColor);
 }
 
@@ -1196,7 +1207,9 @@ static void hook_startRunning(AVCaptureSession *self, SEL _cmd) {
         __weak typeof(self) ws = self;
         [self.mgr startDeviceMotionUpdatesToQueue:[NSOperationQueue mainQueue] withHandler:^(CMDeviceMotion *motion, NSError *error) {
             if (!motion) return;
-            ws.rollAngle = atan2(motion.gravity.x, -motion.gravity.y);
+            double nextRoll = atan2(motion.gravity.x, -motion.gravity.y);
+            if (fabs(nextRoll - ws.rollAngle) < 0.002) return;
+            ws.rollAngle = nextRoll;
             [[NSNotificationCenter defaultCenter] postNotificationName:@"LTLevelDidUpdate" object:nil];
         }];
     } else if (!want && self.running) {
@@ -1892,6 +1905,10 @@ static void (*orig_camViewDidAppear)(id, SEL, BOOL) = NULL;
 static void hook_camViewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
     if (orig_camViewDidAppear) orig_camViewDidAppear(self, _cmd, animated);
     sCameraVC = self;
+    id sv = LPIvarObject(self, "sendControlsView");
+    id cc = LPIvarObject(self, "capturedContainer");
+    sCachedSendControlsView  = [sv isKindOfClass:[UIView class]] ? (UIView *)sv : nil;
+    sCachedCapturedContainer = [cc isKindOfClass:[UIView class]] ? (UIView *)cc : nil;
     [[LPVolumeObserver shared] start];
     if (LTPref(kPrefBackCam, NO) && !gBackCamOneShotDone && sActiveSession) {
         LTAttemptInitialBackCamFlip(sActiveSession);
@@ -1936,24 +1953,26 @@ static void LTArchiveCellSnapshot(UICollectionViewCell *cell, UIImageView *expli
     if (author.length == 0) return; // wait until nameLabel/author text is populated so we don't bucket everything under "Friend"
     NSString *caption = LTFindCaptionTextInView(cell.contentView ?: cell, author);
 
-    NSString *mid = LPIvarObject(cell, "md5") ?: LPIvarObject(cell, "id");
-    if (![mid isKindOfClass:[NSString class]] || mid.length == 0) {
-        mid = LTContentIDForImage(iv.image);
-    }
-    if (mid.length == 0) return;
+    UIImage *snap = iv.image;
+    NSString *explicitMid = LPIvarObject(cell, "md5") ?: LPIvarObject(cell, "id");
+    if (![explicitMid isKindOfClass:[NSString class]]) explicitMid = nil;
 
     static dispatch_once_t setOnce;
     dispatch_once(&setOnce, ^{ sArchivedInSession = [NSMutableSet set]; });
-    if ([sArchivedInSession containsObject:mid]) return;
-    [sArchivedInSession addObject:mid];
+    if (explicitMid.length > 0 && [sArchivedInSession containsObject:explicitMid]) return;
 
-    UIImage *snap = iv.image;
     static dispatch_queue_t sArchiveQueue;
     static dispatch_once_t aqOnce;
     dispatch_once(&aqOnce, ^{
         sArchiveQueue = dispatch_queue_create("com.3nderdev.lockettools.archive", DISPATCH_QUEUE_SERIAL);
     });
     dispatch_async(sArchiveQueue, ^{
+        NSString *mid = explicitMid.length > 0 ? explicitMid : LTContentIDForImage(snap);
+        if (mid.length == 0) return;
+        @synchronized (sArchivedInSession) {
+            if ([sArchivedInSession containsObject:mid]) return;
+            [sArchivedInSession addObject:mid];
+        }
         [LPArchive archiveSnapshotImage:snap caption:caption author:author momentID:mid];
     });
 }
@@ -2053,14 +2072,10 @@ static void LTTryAutoSaveFromCameraVC(void) {
 }
 static void hook_viewSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
     if (orig_viewSetHidden) orig_viewSetHidden(self, _cmd, hidden);
-    if (!hidden && LTPref(kPrefAutoSave, NO) && sCameraVC) {
-        id sendView = LPIvarObject(sCameraVC, "sendControlsView");
-        id capCont  = LPIvarObject(sCameraVC, "capturedContainer");
-        if (self == sendView || self == capCont) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LTTryAutoSaveFromCameraVC();
-            });
-        }
+    if (!hidden && gPrefAutoSave && (self == sCachedSendControlsView || self == sCachedCapturedContainer)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            LTTryAutoSaveFromCameraVC();
+        });
     }
 }
 
@@ -2073,11 +2088,20 @@ static void hook_histCellLayout(UICollectionViewCell *self, SEL _cmd) {
 static void (*orig_collCellLayout)(id, SEL) = NULL;
 static void hook_collCellLayout(UICollectionViewCell *self, SEL _cmd) {
     if (orig_collCellLayout) orig_collCellLayout(self, _cmd);
+    static NSMutableDictionary<NSString *, NSNumber *> *sHistClsCache = nil;
+    if (!sHistClsCache) sHistClsCache = [NSMutableDictionary dictionary];
     NSString *cls = NSStringFromClass([self class]);
-    BOOL nameMatch = ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
-                      [cls containsString:@"Timeline"] || [cls containsString:@"Feed"] ||
-                      [cls containsString:@"PhotoCell"]);
-    if (nameMatch || LTFindLargestPhotoView(self.contentView ?: self) != nil) {
+    NSNumber *cached = sHistClsCache[cls];
+    BOOL nameMatch = NO;
+    if (cached) {
+        nameMatch = cached.boolValue;
+    } else {
+        nameMatch = ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
+                     [cls containsString:@"Timeline"] || [cls containsString:@"Feed"] ||
+                     [cls containsString:@"PhotoCell"]);
+        sHistClsCache[cls] = @(nameMatch);
+    }
+    if (nameMatch) {
         LPHandleHistoryCell(self);
     }
 }
@@ -2597,6 +2621,7 @@ static void LTTriggerAuth(void) {
     if ([key isEqualToString:@"LP_GhostMode"])          { c.ghostModeEnabled = sw.isOn; return; }
 
     LTSetPref(key, sw.isOn);
+    LTSyncCachedPrefs();
 
     if ([key isEqualToString:kPrefKeepAwake]) {
         [UIApplication sharedApplication].idleTimerDisabled = sw.isOn;
@@ -2804,15 +2829,7 @@ static void LocketToolsInit(void) {
     LPSwizzleInstance(objc_getClass("AVCaptureSession"), @selector(addInput:), (IMP)hook_addInput, &orig_addInput);
     LPSwizzleInstance(objc_getClass("AVCaptureSession"), @selector(startRunning), (IMP)hook_startRunning, &orig_startRunning);
     LPSwizzleInstance(objc_getClass("AVCaptureVideoPreviewLayer"), @selector(layoutSublayers), (IMP)hook_previewLayout, &orig_previewLayout);
-    Class photo = objc_getClass("AVCapturePhoto");
-    if (photo) {
-        LPSwizzleInstance(photo, @selector(fileDataRepresentation), (IMP)hook_fileDataRep, &orig_fileDataRep);
-        LPSwizzleInstance(photo, @selector(fileDataRepresentationWithCustomizer:), (IMP)hook_fileDataRepCustom, &orig_fileDataRepCustom);
-    }
-    Class photoOut = objc_getClass("AVCapturePhotoOutput");
-    if (photoOut) {
-        LPSwizzleInstance(photoOut, @selector(capturePhotoWithSettings:delegate:), (IMP)hook_capturePhoto, (IMP *)&orig_capturePhoto);
-    }
+    // Auto-Save now runs cleanly via sendControlsView / capturedContainer visibility
 
     // Display & QoL hooks (LocketPlus)
     LPSwizzleInstance(objc_getClass("CADisplayLink"), @selector(setPreferredFramesPerSecond:), (IMP)hook_setPreferredFPS, (IMP *)&orig_setPreferredFPS);
@@ -2840,6 +2857,7 @@ static void LocketToolsInit(void) {
         if (LTPref(kPrefKeepAwake, NO)) {
             [UIApplication sharedApplication].idleTimerDisabled = YES;
         }
+        LTSyncCachedPrefs();
         LTAttachAllWindows();
         LTSyncBrightness(YES);
         LTSyncPocketState();
@@ -2867,6 +2885,8 @@ static void LocketToolsInit(void) {
         [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             LTSyncBrightness(NO);
             LTShowPrivacyOverlay(YES);
+            LTLevelTracker *lt = [LTLevelTracker shared];
+            if (lt.running) { [lt.mgr stopDeviceMotionUpdates]; lt.running = NO; }
         }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             if (LTPref(kPrefAppLock, NO)) LTShowLockOverlay(YES);
@@ -2874,8 +2894,10 @@ static void LocketToolsInit(void) {
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             LTAttachAllWindows();
             LTShowPrivacyOverlay(NO);
+            LTSyncCachedPrefs();
             LTSyncBrightness(YES);
             LTSyncPocketState();
+            [[LTLevelTracker shared] syncState];
             if ([LPConfig shared].volumeMode != LPVolumeModeOff) {
                 [[LPVolumeObserver shared] start];
             }
