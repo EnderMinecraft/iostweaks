@@ -729,44 +729,109 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
         });
     });
 }
+static BOOL sVolHoldingShutter = NO;
+static NSUInteger sVolHoldGen = 0;
+static UILongPressGestureRecognizer *sHeldLongPress = nil;
+static id sHeldTarget = nil;
+static SEL sHeldAction = NULL;
+
+static void LTInvokeLongPressState(UILongPressGestureRecognizer *gr, id target, SEL action, UIGestureRecognizerState st) {
+    if (!gr || !target || !action || ![target respondsToSelector:action]) return;
+    Method sm = class_getInstanceMethod([UIGestureRecognizer class], @selector(setState:));
+    if (sm) {
+        void (*setSt)(id, SEL, UIGestureRecognizerState) = (void (*)(id, SEL, UIGestureRecognizerState))method_getImplementation(sm);
+        setSt(gr, @selector(setState:), st);
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    [target performSelector:action withObject:gr];
+#pragma clang diagnostic pop
+}
+
+- (void)scheduleShutterRelease {
+    sVolHoldGen++;
+    NSUInteger gen = sVolHoldGen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.42 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (gen != sVolHoldGen || !sVolHoldingShutter) return;
+        sVolHoldingShutter = NO;
+        UILongPressGestureRecognizer *gr = sHeldLongPress;
+        id tgt = sHeldTarget;
+        SEL act = sHeldAction;
+        sHeldLongPress = nil;
+        sHeldTarget = nil;
+        sHeldAction = NULL;
+        if (gr && tgt && act) {
+            LTInvokeLongPressState(gr, tgt, act, UIGestureRecognizerStateEnded);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                Method sm = class_getInstanceMethod([UIGestureRecognizer class], @selector(setState:));
+                if (sm) {
+                    void (*setSt)(id, SEL, UIGestureRecognizerState) = (void (*)(id, SEL, UIGestureRecognizerState))method_getImplementation(sm);
+                    setSt(gr, @selector(setState:), UIGestureRecognizerStatePossible);
+                }
+            });
+        }
+    });
+}
+
 - (void)triggerCapture {
     UIWindow *w = LTActiveWindow();
     if (!w) return;
     UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
-    BOOL fired = NO;
-    NSString *hitSrc = @"none";
-    if (cam) {
-        NSArray<NSString *> *ivarNames = @[@"captureButton", @"primaryCameraButton", @"captureButtonContainer"];
-        for (NSString *ivn in ivarNames) {
-            id obj = LPIvarObject(cam, ivn.UTF8String);
-            if ([obj isKindOfClass:[UIView class]] && LTFiredViewOrControl((UIView *)obj)) {
-                fired = YES;
-                hitSrc = ivn;
-                break;
-            }
-        }
-    }
-    if (!fired) {
-        id cb = cam ? LPIvarObject(cam, "captureButton") : nil;
-        id pcb = cam ? LPIvarObject(cam, "primaryCameraButton") : nil;
-        UIView *cbv = [cb isKindOfClass:[UIView class]] ? (UIView *)cb : nil;
-        NSUInteger grCnt = cbv ? cbv.gestureRecognizers.count : 0;
-        LPShowBanner([NSString stringWithFormat:@"VolCap miss: cam=%@ cb=%@ h=%d gr=%lu pcb=%@",
-                      cam ? @"Y" : @"N",
-                      cb ? NSStringFromClass([cb class]) : @"nil",
-                      cbv ? (int)cbv.hidden : -1,
-                      (unsigned long)grCnt,
-                      pcb ? NSStringFromClass([pcb class]) : @"nil"], nil);
+    if (!cam) return;
+
+    // Never re-trigger capture while the Send preview is already visible (prevents accidental auto-send)
+    id sendObj = LPIvarObject(cam, "sendControlsView");
+    if ([sendObj isKindOfClass:[UIView class]] && !((UIView *)sendObj).hidden && ((UIView *)sendObj).alpha > 0.1) {
         return;
     }
-    id cbDiag = cam ? LPIvarObject(cam, "captureButton") : nil;
-    NSUInteger tCnt = [cbDiag isKindOfClass:[UIControl class]] ? ((UIControl *)cbDiag).allTargets.count : 0;
-    NSUInteger evMask = [cbDiag isKindOfClass:[UIControl class]] ? ((UIControl *)cbDiag).allControlEvents : 0;
-    NSUInteger gCnt = [cbDiag isKindOfClass:[UIView class]] ? ((UIView *)cbDiag).gestureRecognizers.count : 0;
-    NSString *grCls = (gCnt > 0 && [cbDiag isKindOfClass:[UIView class]]) ? NSStringFromClass([((UIView *)cbDiag).gestureRecognizers.firstObject class]) : @"none";
-    LPShowBanner([NSString stringWithFormat:@"VOL cap: %@ t=%lu ev=0x%lx g=%lu(%@)", hitSrc, (unsigned long)tCnt, (unsigned long)evMask, (unsigned long)gCnt, grCls],
-                 [UIColor colorWithWhite:0.12 alpha:0.95]);
-    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+
+    // If already holding the shutter (long-press video recording), just extend the release timer
+    if (sVolHoldingShutter) {
+        [self scheduleShutterRelease];
+        return;
+    }
+
+    id cb = LPIvarObject(cam, "captureButton");
+    if ([cb isKindOfClass:[UIView class]]) {
+        for (UIGestureRecognizer *gr in ((UIView *)cb).gestureRecognizers) {
+            if ([gr isKindOfClass:[UILongPressGestureRecognizer class]] && gr.enabled) {
+                @try {
+                    NSArray *targets = [gr valueForKey:@"_targets"];
+                    for (id pair in targets) {
+                        id target = [pair valueForKey:@"_target"];
+                        SEL action = NULL;
+                        Ivar aIv = class_getInstanceVariable(object_getClass(pair), "_action");
+                        if (aIv) {
+                            ptrdiff_t off = ivar_getOffset(aIv);
+                            action = *(SEL *)((uint8_t *)(__bridge void *)pair + off);
+                        }
+                        if (target && action && [target respondsToSelector:action]) {
+                            sVolHoldingShutter = YES;
+                            sHeldLongPress = (UILongPressGestureRecognizer *)gr;
+                            sHeldTarget = target;
+                            sHeldAction = action;
+                            LTInvokeLongPressState(sHeldLongPress, target, action, UIGestureRecognizerStateBegan);
+                            [self scheduleShutterRelease];
+                            [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+                            return;
+                        }
+                    }
+                } @catch (NSException *e) {}
+            }
+        }
+        if (LTFiredViewOrControl((UIView *)cb)) {
+            [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+            return;
+        }
+    }
+    NSArray<NSString *> *fallbacks = @[@"primaryCameraButton", @"captureButtonContainer"];
+    for (NSString *ivn in fallbacks) {
+        id obj = LPIvarObject(cam, ivn.UTF8String);
+        if ([obj isKindOfClass:[UIView class]] && LTFiredViewOrControl((UIView *)obj)) {
+            [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+            return;
+        }
+    }
 }
 - (void)adjustZoomDelta:(float)delta {
     AVCaptureDevice *dev = LTFindActiveCaptureDevice();
@@ -800,7 +865,7 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     if (mode == LPVolumeModeOff) return;
 
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    NSTimeInterval minGap = (mode == LPVolumeModeCapture) ? 0.65 : 0.12;
+    NSTimeInterval minGap = (mode == LPVolumeModeCapture) ? 0.08 : 0.12;
     if (now - sLastVolumeTriggerTime < minGap) return;
     sLastVolumeTriggerTime = now;
     LPShowBanner([NSString stringWithFormat:@"VOL act: m=%ld d=%.3f sess=%d", (long)mode, diff, sActiveSession != nil],
