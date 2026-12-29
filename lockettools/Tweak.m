@@ -33,6 +33,7 @@ static NSString *const kPrefPureBlackOLED  = @"LT_PureBlackOLED";
 static NSString *const kPrefAccentIdx      = @"LT_AccentIdx";
 static NSString *const kPrefMuteHaptics    = @"LT_MuteHaptics";
 static NSString *const kPrefPortraitLock   = @"LT_PortraitLock";
+static NSString *const kPrefDebugBanners   = @"LT_DebugBanners";
 static NSString *const kPrefAppLock        = @"LT_AppLock";
 static NSString *const kPrefPrivacyShield  = @"LT_PrivacyShield";
 static NSString *const kPrefNotifPrivacy   = @"LT_NotifPrivacy";
@@ -284,10 +285,34 @@ static void LTApplyAllWindowAppearance(void) {
     }
 }
 
+static NSMutableArray<UILabel *> *sActiveBanners = nil;
+
+static void LPRelayoutBanners(UIWindow *win) {
+    if (!win || !sActiveBanners) return;
+    CGFloat topInset = win.safeAreaInsets.top + 8;
+    CGFloat w = MIN(win.bounds.size.width - 32, 360);
+    CGFloat x = (win.bounds.size.width - w) / 2.0;
+    [UIView animateWithDuration:0.20 animations:^{
+        for (NSUInteger i = 0; i < sActiveBanners.count; i++) {
+            UILabel *b = sActiveBanners[i];
+            b.frame = CGRectMake(x, topInset + i * 46.0, w, 40);
+        }
+    }];
+}
+
 static void LPShowBanner(NSString *message, UIColor *bgColor) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *win = LTActiveWindow();
         if (!win) return;
+        if (!sActiveBanners) sActiveBanners = [NSMutableArray array];
+
+        // Keep stack capped at 5 visible banners
+        while (sActiveBanners.count >= 5) {
+            UILabel *oldest = sActiveBanners.lastObject;
+            [sActiveBanners removeLastObject];
+            [oldest removeFromSuperview];
+        }
+
         UILabel *banner = [[UILabel alloc] init];
         banner.text = message;
         banner.textColor = UIColor.whiteColor;
@@ -298,22 +323,33 @@ static void LPShowBanner(NSString *message, UIColor *bgColor) {
         banner.clipsToBounds = YES;
         banner.numberOfLines = 2;
 
-        CGFloat topInset = win.safeAreaInsets.top + 8;
         CGFloat w = MIN(win.bounds.size.width - 32, 360);
         banner.frame = CGRectMake((win.bounds.size.width - w) / 2.0, -60, w, 40);
+        banner.alpha = 0;
         [win addSubview:banner];
+        [sActiveBanners insertObject:banner atIndex:0];
 
-        [UIView animateWithDuration:0.28 animations:^{
-            banner.frame = CGRectMake((win.bounds.size.width - w) / 2.0, topInset, w, 40);
-        } completion:^(BOOL finished) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [UIView animateWithDuration:0.25 animations:^{
-                    banner.alpha = 0;
-                    banner.frame = CGRectMake((win.bounds.size.width - w) / 2.0, -60, w, 40);
-                } completion:^(BOOL f) { [banner removeFromSuperview]; }];
-            });
+        [UIView animateWithDuration:0.22 animations:^{
+            banner.alpha = 1;
         }];
+        LPRelayoutBanners(win);
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (![sActiveBanners containsObject:banner]) return;
+            [UIView animateWithDuration:0.22 animations:^{
+                banner.alpha = 0;
+            } completion:^(BOOL f) {
+                [sActiveBanners removeObject:banner];
+                [banner removeFromSuperview];
+                LPRelayoutBanners(LTActiveWindow());
+            }];
+        });
     });
+}
+
+static void LPShowDebugBanner(NSString *message, UIColor *bgColor) {
+    if (!LTPref(kPrefDebugBanners, NO)) return;
+    LPShowBanner(message, bgColor);
 }
 
 // ------------------------------------------------------------
@@ -713,19 +749,19 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
 }
 - (void)resetVolumeSliderTo:(float)target {
     if (!sHiddenVolumeView) {
-        LPShowBanner(@"VOL rst: no MPVolumeView!", nil);
+        LPShowDebugBanner(@"VOL rst: no MPVolumeView!", nil);
         return;
     }
     UISlider *slider = LTFindSliderRecursively(sHiddenVolumeView);
     if (!slider) {
-        LPShowBanner(@"VOL rst: no UISlider!", nil);
+        LPShowDebugBanner(@"VOL rst: no UISlider!", nil);
         return;
     }
     float before = slider.value;
     sResettingVolume = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         [slider setValue:target animated:NO];
-        LPShowBanner([NSString stringWithFormat:@"VOL rst: %.2f->%.2f (win=%d)", before, slider.value, sHiddenVolumeView.window != nil],
+        LPShowDebugBanner([NSString stringWithFormat:@"VOL rst: %.2f->%.2f (win=%d)", before, slider.value, sHiddenVolumeView.window != nil],
                      [UIColor colorWithWhite:0.12 alpha:0.95]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             sResettingVolume = NO;
@@ -839,7 +875,7 @@ static void LTInvokeLongPressState(UILongPressGestureRecognizer *gr, id target, 
 - (void)adjustZoomDelta:(float)delta {
     AVCaptureDevice *dev = LTFindActiveCaptureDevice();
     if (!dev) {
-        LPShowBanner(@"VOL zoom: dev=nil", nil);
+        LPShowDebugBanner(@"VOL zoom: dev=nil", nil);
         return;
     }
     NSError *err = nil;
@@ -850,10 +886,10 @@ static void LTInvokeLongPressState(UILongPressGestureRecognizer *gr, id target, 
         CGFloat nextZ = MAX(minZ, MIN(maxZ, oldZ + delta));
         dev.videoZoomFactor = nextZ;
         [dev unlockForConfiguration];
-        LPShowBanner([NSString stringWithFormat:@"VOL zoom: %.2f->%.2f (%.1f-%.1f) step=%.2f", oldZ, nextZ, minZ, maxZ, delta],
+        LPShowDebugBanner([NSString stringWithFormat:@"VOL zoom: %.2f->%.2f (%.1f-%.1f) step=%.2f", oldZ, nextZ, minZ, maxZ, delta],
                      [UIColor colorWithWhite:0.12 alpha:0.95]);
     } else {
-        LPShowBanner([NSString stringWithFormat:@"VOL zoom lock err: %@", err.localizedDescription ?: @"nil"], nil);
+        LPShowDebugBanner([NSString stringWithFormat:@"VOL zoom lock err: %@", err.localizedDescription ?: @"nil"], nil);
     }
 }
 - (void)handleVolumeDelta:(float)diff oldVol:(float)oldVol {
@@ -861,7 +897,7 @@ static void LTInvokeLongPressState(UILongPressGestureRecognizer *gr, id target, 
     UIApplicationState appState = [UIApplication sharedApplication].applicationState;
     LPVolumeMode mode = [LPConfig shared].volumeMode;
     if (appState != UIApplicationStateActive) {
-        LPShowBanner([NSString stringWithFormat:@"VOL skip: appState=%ld", (long)appState],
+        LPShowDebugBanner([NSString stringWithFormat:@"VOL skip: appState=%ld", (long)appState],
                      [UIColor colorWithWhite:0.12 alpha:0.95]);
         return;
     }
@@ -871,7 +907,7 @@ static void LTInvokeLongPressState(UILongPressGestureRecognizer *gr, id target, 
     NSTimeInterval minGap = (mode == LPVolumeModeCapture) ? 0.08 : 0.12;
     if (now - sLastVolumeTriggerTime < minGap) return;
     sLastVolumeTriggerTime = now;
-    LPShowBanner([NSString stringWithFormat:@"VOL act: m=%ld d=%.3f sess=%d", (long)mode, diff, sActiveSession != nil],
+    LPShowDebugBanner([NSString stringWithFormat:@"VOL act: m=%ld d=%.3f sess=%d", (long)mode, diff, sActiveSession != nil],
                  [UIColor colorWithWhite:0.12 alpha:0.95]);
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -893,7 +929,7 @@ static void LTInvokeLongPressState(UILongPressGestureRecognizer *gr, id target, 
     NSString *reason = info[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
     NSNumber *volNum = info[@"AVSystemController_AudioVolumeNotificationParameter"];
     if ([LPConfig shared].volumeMode != LPVolumeModeOff) {
-        LPShowBanner([NSString stringWithFormat:@"VOL notif: r=%@ v=%@", reason ?: @"nil", volNum ?: @"nil"],
+        LPShowDebugBanner([NSString stringWithFormat:@"VOL notif: r=%@ v=%@", reason ?: @"nil", volNum ?: @"nil"],
                      [UIColor colorWithWhite:0.12 alpha:0.95]);
     }
     if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
@@ -911,7 +947,7 @@ static void LTInvokeLongPressState(UILongPressGestureRecognizer *gr, id target, 
     float oldVol = ([oldObj isKindOfClass:[NSNumber class]]) ? [oldObj floatValue] : sLastOutputVolume;
     float diff = newVol - oldVol;
     if ([LPConfig shared].volumeMode != LPVolumeModeOff) {
-        LPShowBanner([NSString stringWithFormat:@"VOL kvo: %.2f->%.2f app=%ld", oldVol, newVol, (long)[UIApplication sharedApplication].applicationState],
+        LPShowDebugBanner([NSString stringWithFormat:@"VOL kvo: %.2f->%.2f app=%ld", oldVol, newVol, (long)[UIApplication sharedApplication].applicationState],
                      [UIColor colorWithWhite:0.12 alpha:0.95]);
     }
     if (fabsf(diff) < 0.001f) return;
@@ -1375,10 +1411,10 @@ static void hook_didFinishPhoto(id self, SEL _cmd, AVCapturePhotoOutput *output,
             if (h != gLastSavedHash) {
                 gLastSavedHash = h;
                 LTSaveDataToPhotos(data);
-                LPShowBanner(@"Auto-saved photo", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
+                LPShowDebugBanner(@"Auto-saved photo", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
             }
         } else {
-            LPShowBanner(@"Auto-save: photo data empty", nil);
+            LPShowDebugBanner(@"Auto-save: photo data empty", nil);
         }
     }
 }
@@ -1396,7 +1432,7 @@ static void hook_capturePhoto(AVCapturePhotoOutput *self, SEL _cmd, AVCapturePho
         SEL sel = @selector(captureOutput:didFinishProcessingPhoto:error:);
         BOOL hasSel = (class_getInstanceMethod(dc, sel) != NULL);
         if (LTPref(kPrefAutoSave, NO)) {
-            LPShowBanner([NSString stringWithFormat:@"AS cap: %@ m=%d", clsName ?: @"nil", hasSel ? 1 : 0],
+            LPShowDebugBanner([NSString stringWithFormat:@"AS cap: %@ m=%d", clsName ?: @"nil", hasSel ? 1 : 0],
                          [UIColor colorWithWhite:0.15 alpha:0.95]);
         }
         if (clsName && ![sSwizzledPhotoDelegates containsObject:clsName] && hasSel) {
@@ -1748,7 +1784,7 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     UIView *hit = [target hitTest:pt withEvent:nil];
     UIView *cellRoot = [self historyCellForView:hit];
     if (!cellRoot) {
-        LPShowBanner([NSString stringWithFormat:@"DT skip: hit=%@", hit ? NSStringFromClass([hit class]) : @"nil"], nil);
+        LPShowDebugBanner([NSString stringWithFormat:@"DT skip: hit=%@", hit ? NSStringFromClass([hit class]) : @"nil"], nil);
         return;
     }
 
@@ -1757,7 +1793,7 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     BOOL sent = NO;
     NSString *diag = LTTriggerHeartReactionWithDiag(cellRoot, &sent);
     if (!sent) {
-        LPShowBanner(diag, nil);
+        LPShowDebugBanner(diag, nil);
     }
 
     UILabel *heart = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 88, 88)];
@@ -2351,6 +2387,7 @@ static void LTTriggerAuth(void) {
             @{@"type": @"toggle", @"title": @"Double-Tap Like in History",    @"key": @"LP_DoubleTapLike"},
             @{@"type": @"toggle", @"title": @"Unmute History Videos",         @"key": @"LP_UnmuteHistory"},
             @{@"type": @"toggle", @"title": @"Upload Failure Notice Banner",  @"key": @"LP_UploadBanner"},
+            @{@"type": @"toggle", @"title": @"Show Debug Banners",            @"key": kPrefDebugBanners,   @"def": @NO},
         ]},
         @{@"title": @"Privacy & Security", @"rows": @[
             @{@"type": @"toggle", @"title": @"Block Ad & Analytics Hosts",    @"key": kPrefBlockAds,       @"def": @YES},
@@ -2572,7 +2609,7 @@ static void LTTriggerAuth(void) {
         LTSyncPocketState();
         if (sw.isOn) {
             UIDevice *dev = [UIDevice currentDevice];
-            LPShowBanner([NSString stringWithFormat:@"Pocket: prox=%@ state=%d",
+            LPShowDebugBanner([NSString stringWithFormat:@"Pocket: prox=%@ state=%d",
                           dev.isProximityMonitoringEnabled ? @"ON" : @"OFF",
                           dev.proximityState ? 1 : 0],
                          [UIColor colorWithWhite:0.15 alpha:0.95]);
@@ -2816,7 +2853,7 @@ static void LocketToolsInit(void) {
         [nc addObserverForName:UIDeviceProximityStateDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             LTSyncPocketState();
             if (LTPref(kPrefPocketLock, NO)) {
-                LPShowBanner([NSString stringWithFormat:@"Pocket notif: state=%d",
+                LPShowDebugBanner([NSString stringWithFormat:@"Pocket notif: state=%d",
                               [UIDevice currentDevice].proximityState ? 1 : 0],
                              [UIColor colorWithWhite:0.15 alpha:0.95]);
             }
