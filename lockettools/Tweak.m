@@ -1749,6 +1749,9 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     return inst;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    if ([other isKindOfClass:[UIPinchGestureRecognizer class]] || [other isKindOfClass:[UIPanGestureRecognizer class]]) {
+        return NO;
+    }
     return YES;
 }
 - (UIView *)historyCellForView:(UIView *)v {
@@ -1794,12 +1797,6 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
         cur = cur.superview;
     }
     return ([self historyCellForView:hit] != nil);
-}
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
-    if ([b isKindOfClass:[UIPinchGestureRecognizer class]] || [b isKindOfClass:[UIPanGestureRecognizer class]]) {
-        return NO;
-    }
-    return YES;
 }
 - (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr {
     if (![LPConfig shared].enableDoubleTapLike || gr.state != UIGestureRecognizerStateRecognized) return;
