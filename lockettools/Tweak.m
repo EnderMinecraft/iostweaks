@@ -899,6 +899,7 @@ static void LTAttemptInitialBackCamFlip(AVCaptureSession *session) {
                 AVCaptureSession *checkSess = sActiveSession ?: sess;
                 if (LTSessionIsOnBackCamera(checkSess)) {
                     gBackCamOneShotDone = YES;
+                    if (LTPref(kPrefTorchHold, NO)) LTApplyTorch(YES);
                 } else if (gBackCamRetryCount < 3) {
                     LTAttemptInitialBackCamFlip(checkSess);
                 } else {
@@ -931,42 +932,22 @@ static void hook_setVideoMirrored(AVCaptureConnection *self, SEL _cmd, BOOL mirr
     if (orig_setVideoMirrored) ((Fn)orig_setVideoMirrored)(self, _cmd, mirrored);
 }
 
-static BOOL gDidSilentBackSwap = NO;
 static IMP orig_addInput = NULL;
 static void hook_addInput(AVCaptureSession *self, SEL _cmd, AVCaptureInput *input) {
     sActiveSession = self;
     typedef void (*Fn)(id, SEL, AVCaptureInput *);
-    if (LTPref(kPrefBackCam, NO) && !gBackCamOneShotDone && [input isKindOfClass:[AVCaptureDeviceInput class]]) {
+    if (orig_addInput) ((Fn)orig_addInput)(self, _cmd, input);
+    if (LTPref(kPrefTorchHold, NO) && [input isKindOfClass:[AVCaptureDeviceInput class]]) {
         AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)input;
-        if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionFront) {
-            AVCaptureDevice *backDev = LTFindActiveBackCamera();
-            if (backDev && backDev.position == AVCaptureDevicePositionBack) {
-                NSError *err = nil;
-                AVCaptureDeviceInput *backInput = [AVCaptureDeviceInput deviceInputWithDevice:backDev error:&err];
-                if (backInput && !err) {
-                    gBackCamOneShotDone = YES;
-                    gDidSilentBackSwap = YES;
-                    ((Fn)orig_addInput)(self, _cmd, backInput);
-                    // Sync CaptureActor UI state to Back after session settles
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        if (!gDidSilentBackSwap || !LTPref(kPrefBackCam, NO)) return;
-                        gDidSilentBackSwap = NO;
-                        UIWindow *w = LTActiveWindow();
-                        UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
-                        if (!cam) return;
-                        Ivar iv = class_getInstanceVariable([cam class], "flipCameraButton");
-                        if (!iv) return;
-                        id btn = object_getIvar(cam, iv);
-                        if (btn && [btn isKindOfClass:[UIView class]]) {
-                            LTFiredViewOrControl((UIView *)btn);
-                        }
-                    });
-                    return;
-                }
-            }
+        if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionBack && di.device.hasTorch) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (LTPref(kPrefTorchHold, NO)) LTApplyTorch(YES);
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (LTPref(kPrefTorchHold, NO)) LTApplyTorch(YES);
+            });
         }
     }
-    if (orig_addInput) ((Fn)orig_addInput)(self, _cmd, input);
 }
 
 static IMP orig_startRunning = NULL;
@@ -1856,6 +1837,43 @@ static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
     }
 }
 
+static void (*orig_viewSetHidden)(id, SEL, BOOL) = NULL;
+static void LTTryAutoSaveFromCameraVC(void) {
+    if (!LTPref(kPrefAutoSave, NO)) return;
+    UIViewController *camVC = sCameraVC ?: LTFindCameraVC(LTActiveWindow().rootViewController);
+    if (!camVC) return;
+    UIImageView *origIV = LPIvarObject(camVC, "capturedOriginalImageView");
+    UIImageView *capIV  = LPIvarObject(camVC, "capturedImageView");
+    UIImage *img = ([origIV isKindOfClass:[UIImageView class]] && origIV.image) ? origIV.image :
+                   ([capIV isKindOfClass:[UIImageView class]] && capIV.image) ? capIV.image : nil;
+    if (!img || img.size.width < 120 || img.size.height < 120) return;
+    NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
+        ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
+    CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
+    NSData *jpg = UIImageJPEGRepresentation(img, q);
+    if (!jpg.length) return;
+    NSUInteger sampleLen = MIN(jpg.length, (NSUInteger)64);
+    NSData *head = [jpg subdataWithRange:NSMakeRange(0, sampleLen)];
+    NSUInteger h = head.hash ^ jpg.length;
+    if (h != gLastSavedHash) {
+        gLastSavedHash = h;
+        LTSaveDataToPhotos(jpg);
+        LPShowBanner(@"Auto-saved photo", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
+    }
+}
+static void hook_viewSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
+    if (orig_viewSetHidden) orig_viewSetHidden(self, _cmd, hidden);
+    if (!hidden && LTPref(kPrefAutoSave, NO) && sCameraVC) {
+        id sendView = LPIvarObject(sCameraVC, "sendControlsView");
+        id capCont  = LPIvarObject(sCameraVC, "capturedContainer");
+        if (self == sendView || self == capCont) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LTTryAutoSaveFromCameraVC();
+            });
+        }
+    }
+}
+
 static void (*orig_histCellLayout)(id, SEL) = NULL;
 static void hook_histCellLayout(UICollectionViewCell *self, SEL _cmd) {
     if (orig_histCellLayout) orig_histCellLayout(self, _cmd);
@@ -2560,6 +2578,7 @@ static void LocketToolsInit(void) {
 
     // Orientation & Notification privacy
     LPSwizzleInstance(objc_getClass("UIView"), @selector(setBackgroundColor:), (IMP)hook_viewSetBgColor, (IMP *)&orig_viewSetBgColor);
+    LPSwizzleInstance(objc_getClass("UIView"), @selector(setHidden:), (IMP)hook_viewSetHidden, (IMP *)&orig_viewSetHidden);
     LPSwizzleInstance(objc_getClass("UIApplication"), @selector(sendEvent:), (IMP)hook_appSendEvent, (IMP *)&orig_appSendEvent);
     LPSwizzleInstance(objc_getClass("UIViewController"), @selector(supportedInterfaceOrientations), (IMP)hook_orient, &orig_orient);
     dispatch_async(dispatch_get_main_queue(), ^{
