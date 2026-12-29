@@ -1769,6 +1769,11 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     if (![LPConfig shared].enableDoubleTapLike) return NO;
     UIView *hit = touch.view;
     if (!hit) return NO;
+    // Ignore all touches inside CameraViewController (never interfere with pinch-to-zoom or shutter)
+    UIViewController *owner = LTOwningVC(hit);
+    if (owner && [NSStringFromClass([owner class]) containsString:@"CameraViewController"]) {
+        return NO;
+    }
     // Ignore taps directly on small buttons, text inputs, or the quick picker itself
     UIView *cur = hit;
     while (cur) {
@@ -1791,6 +1796,9 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     return ([self historyCellForView:hit] != nil);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+    if ([b isKindOfClass:[UIPinchGestureRecognizer class]] || [b isKindOfClass:[UIPanGestureRecognizer class]]) {
+        return NO;
+    }
     return YES;
 }
 - (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr {
