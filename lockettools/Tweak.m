@@ -729,17 +729,28 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
         CGFloat nextZ = MAX(minZ, MIN(maxZ, dev.videoZoomFactor + delta));
         dev.videoZoomFactor = nextZ;
         [dev unlockForConfiguration];
+        LPShowBanner([NSString stringWithFormat:@"VOL zoom: %.2f (%.1f-%.1f)", nextZ, minZ, maxZ],
+                     [UIColor colorWithWhite:0.12 alpha:0.95]);
+    } else {
+        LPShowBanner([NSString stringWithFormat:@"VOL zoom lock err: %@", err.localizedDescription ?: @"nil"], nil);
     }
 }
 - (void)handleVolumeDelta:(float)diff oldVol:(float)oldVol {
     if (sResettingVolume) return;
-    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    UIApplicationState appState = [UIApplication sharedApplication].applicationState;
     LPVolumeMode mode = [LPConfig shared].volumeMode;
+    if (appState != UIApplicationStateActive) {
+        LPShowBanner([NSString stringWithFormat:@"VOL skip: appState=%ld", (long)appState],
+                     [UIColor colorWithWhite:0.12 alpha:0.95]);
+        return;
+    }
     if (mode == LPVolumeModeOff) return;
 
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if (now - sLastVolumeTriggerTime < 0.22) return;
     sLastVolumeTriggerTime = now;
+    LPShowBanner([NSString stringWithFormat:@"VOL act: m=%ld d=%.3f sess=%d", (long)mode, diff, sActiveSession != nil],
+                 [UIColor colorWithWhite:0.12 alpha:0.95]);
 
     if (mode == LPVolumeModeCapture) {
         [self triggerCapture];
@@ -756,8 +767,12 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     if (sResettingVolume) return;
     NSDictionary *info = n.userInfo;
     NSString *reason = info[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
-    if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
     NSNumber *volNum = info[@"AVSystemController_AudioVolumeNotificationParameter"];
+    if ([LPConfig shared].volumeMode != LPVolumeModeOff) {
+        LPShowBanner([NSString stringWithFormat:@"VOL notif: r=%@ v=%@", reason ?: @"nil", volNum ?: @"nil"],
+                     [UIColor colorWithWhite:0.12 alpha:0.95]);
+    }
+    if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
     if (!volNum) return;
     float newVol = volNum.floatValue;
     float oldVol = sLastOutputVolume >= 0 ? sLastOutputVolume : 0.5f;
@@ -771,6 +786,10 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     id oldObj = change[NSKeyValueChangeOldKey];
     float oldVol = ([oldObj isKindOfClass:[NSNumber class]]) ? [oldObj floatValue] : sLastOutputVolume;
     float diff = newVol - oldVol;
+    if ([LPConfig shared].volumeMode != LPVolumeModeOff) {
+        LPShowBanner([NSString stringWithFormat:@"VOL kvo: %.2f->%.2f app=%ld", oldVol, newVol, (long)[UIApplication sharedApplication].applicationState],
+                     [UIColor colorWithWhite:0.12 alpha:0.95]);
+    }
     if (fabsf(diff) < 0.001f) return;
     [self handleVolumeDelta:diff oldVol:oldVol];
 }
@@ -1276,8 +1295,10 @@ static void LTSaveDataToPhotos(NSData *data) {
         [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
             [PHAssetChangeRequest creationRequestForAssetFromImage:img];
         } completionHandler:^(BOOL success, NSError * _Nullable error) {
-            if (!success && error) {
-                LPShowBanner([NSString stringWithFormat:@"Auto-save failed: %@", error.localizedDescription], nil);
+            if (success) {
+                LPShowBanner(@"AS: Photos saved OK!", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
+            } else {
+                LPShowBanner([NSString stringWithFormat:@"AS fail: %@", error.localizedDescription ?: @"unknown"], nil);
             }
         }];
     };
@@ -1826,6 +1847,9 @@ static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
             id capIV = LPIvarObject(camVC, "capturedImageView");
             id origIV = LPIvarObject(camVC, "capturedOriginalImageView");
             if (self == capIV || self == origIV) {
+                LPShowBanner([NSString stringWithFormat:@"AS setImg: %@ %.0fx%.0f",
+                              self == origIV ? @"orig" : @"cap", image.size.width, image.size.height],
+                             [UIColor colorWithWhite:0.12 alpha:0.95]);
                 NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
                     ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
                 CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
@@ -1869,24 +1893,33 @@ static void (*orig_viewSetHidden)(id, SEL, BOOL) = NULL;
 static void LTTryAutoSaveFromCameraVC(void) {
     if (!LTPref(kPrefAutoSave, NO)) return;
     UIViewController *camVC = sCameraVC ?: LTFindCameraVC(LTActiveWindow().rootViewController);
-    if (!camVC) return;
+    if (!camVC) {
+        LPShowBanner(@"AS: camVC=nil", nil);
+        return;
+    }
     UIImageView *origIV = LPIvarObject(camVC, "capturedOriginalImageView");
     UIImageView *capIV  = LPIvarObject(camVC, "capturedImageView");
-    UIImage *img = ([origIV isKindOfClass:[UIImageView class]] && origIV.image) ? origIV.image :
-                   ([capIV isKindOfClass:[UIImageView class]] && capIV.image) ? capIV.image : nil;
+    CGSize osz = ([origIV isKindOfClass:[UIImageView class]] && origIV.image) ? origIV.image.size : CGSizeZero;
+    CGSize csz = ([capIV isKindOfClass:[UIImageView class]] && capIV.image) ? capIV.image.size : CGSizeZero;
+    LPShowBanner([NSString stringWithFormat:@"AS iv: orig=%.0fx%.0f cap=%.0fx%.0f", osz.width, osz.height, csz.width, csz.height],
+                 [UIColor colorWithWhite:0.12 alpha:0.95]);
+    UIImage *img = (osz.width > 0) ? origIV.image : ((csz.width > 0) ? capIV.image : nil);
     if (!img || img.size.width < 120 || img.size.height < 120) return;
     NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
         ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
     CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
     NSData *jpg = UIImageJPEGRepresentation(img, q);
-    if (!jpg.length) return;
+    if (!jpg.length) { LPShowBanner(@"AS: jpg empty", nil); return; }
     NSUInteger sampleLen = MIN(jpg.length, (NSUInteger)64);
     NSData *head = [jpg subdataWithRange:NSMakeRange(0, sampleLen)];
     NSUInteger h = head.hash ^ jpg.length;
     if (h != gLastSavedHash) {
         gLastSavedHash = h;
+        LPShowBanner([NSString stringWithFormat:@"AS: saving %luKB q=%ld%%", (unsigned long)(jpg.length / 1024), (long)qPct],
+                     [UIColor colorWithWhite:0.12 alpha:0.95]);
         LTSaveDataToPhotos(jpg);
-        LPShowBanner(@"Auto-saved photo", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
+    } else {
+        LPShowBanner(@"AS: duplicate hash skipped", [UIColor colorWithWhite:0.12 alpha:0.95]);
     }
 }
 static void hook_viewSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
@@ -1895,6 +1928,8 @@ static void hook_viewSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
         id sendView = LPIvarObject(sCameraVC, "sendControlsView");
         id capCont  = LPIvarObject(sCameraVC, "capturedContainer");
         if (self == sendView || self == capCont) {
+            LPShowBanner([NSString stringWithFormat:@"AS view: send=%d cont=%d", self == sendView, self == capCont],
+                         [UIColor colorWithWhite:0.12 alpha:0.95]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 LTTryAutoSaveFromCameraVC();
             });
