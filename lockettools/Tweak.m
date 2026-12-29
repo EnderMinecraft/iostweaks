@@ -692,12 +692,14 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     if (!w) return;
     UIViewController *cam = sCameraVC ?: LTFindCameraVC(w.rootViewController);
     BOOL fired = NO;
+    NSString *hitSrc = @"none";
     if (cam) {
         NSArray<NSString *> *ivarNames = @[@"captureButton", @"primaryCameraButton", @"captureButtonContainer"];
         for (NSString *ivn in ivarNames) {
             id obj = LPIvarObject(cam, ivn.UTF8String);
             if ([obj isKindOfClass:[UIView class]] && LTFiredViewOrControl((UIView *)obj)) {
                 fired = YES;
+                hitSrc = ivn;
                 break;
             }
         }
@@ -705,7 +707,10 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     if (!fired) {
         NSInteger checked = 0;
         UIView *found = LTFindShutterInView(w, w.bounds.size.width, w.bounds.size.height, &checked);
-        if (found) fired = LTFiredViewOrControl(found);
+        if (found) {
+            fired = LTFiredViewOrControl(found);
+            if (fired) hitSrc = @"scan";
+        }
         if (!fired) {
             id cb = cam ? LPIvarObject(cam, "captureButton") : nil;
             id pcb = cam ? LPIvarObject(cam, "primaryCameraButton") : nil;
@@ -717,11 +722,16 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
             return;
         }
     }
+    LPShowBanner([NSString stringWithFormat:@"VOL cap hit: %@", hitSrc],
+                 [UIColor colorWithWhite:0.12 alpha:0.95]);
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
 }
 - (void)adjustZoomDelta:(float)delta {
     AVCaptureDevice *dev = LTFindActiveCaptureDevice();
-    if (!dev) return;
+    if (!dev) {
+        LPShowBanner(@"VOL zoom: dev=nil", nil);
+        return;
+    }
     NSError *err = nil;
     if ([dev lockForConfiguration:&err]) {
         CGFloat minZ = dev.minAvailableVideoZoomFactor;
@@ -747,17 +757,20 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     if (mode == LPVolumeModeOff) return;
 
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (now - sLastVolumeTriggerTime < 0.22) return;
+    NSTimeInterval minGap = (mode == LPVolumeModeCapture) ? 0.65 : 0.12;
+    if (now - sLastVolumeTriggerTime < minGap) return;
     sLastVolumeTriggerTime = now;
     LPShowBanner([NSString stringWithFormat:@"VOL act: m=%ld d=%.3f sess=%d", (long)mode, diff, sActiveSession != nil],
                  [UIColor colorWithWhite:0.12 alpha:0.95]);
 
-    if (mode == LPVolumeModeCapture) {
-        [self triggerCapture];
-    } else if (mode == LPVolumeModeZoom) {
-        float step = [LPConfig shared].volumeZoomStep;
-        [self adjustZoomDelta:(diff >= 0 ? step : -step)];
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (mode == LPVolumeModeCapture) {
+            [self triggerCapture];
+        } else if (mode == LPVolumeModeZoom) {
+            float step = [LPConfig shared].volumeZoomStep;
+            [self adjustZoomDelta:(diff >= 0 ? step : -step)];
+        }
+    });
 
     float baseline = (oldVol > 0.08f && oldVol < 0.92f) ? oldVol : 0.5f;
     sLastOutputVolume = baseline;
