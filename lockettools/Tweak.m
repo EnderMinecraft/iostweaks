@@ -1762,19 +1762,23 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
         if ([cur isKindOfClass:[UITextView class]] || [cur isKindOfClass:[UITextField class]]) {
             return NO;
         }
-        if ([cur isKindOfClass:[UIControl class]] &&
-            cur.bounds.size.width > 0 && cur.bounds.size.width < 160 &&
-            cur.bounds.size.height > 0 && cur.bounds.size.height < 160) {
+        if ([cur isKindOfClass:[UIControl class]]) {
             return NO;
         }
         NSString *cls = NSStringFromClass([cur class]);
         if ([cls containsString:@"ReactionsQuickPickerView"] || [cls containsString:@"EmojiReactionButton"] ||
-            [cls containsString:@"SettingsMenu"] || [cls containsString:@"CameraViewController"]) {
+            [cls containsString:@"SettingsMenu"] || [cls containsString:@"CameraViewController"] ||
+            [cls containsString:@"Retry"] || [cls containsString:@"Delete"] ||
+            [cls containsString:@"Caption"] || [cls containsString:@"Overlay"] ||
+            [cls containsString:@"Button"] || [cls containsString:@"ReplyBar"]) {
             return NO;
         }
         cur = cur.superview;
     }
     return ([self historyCellForView:hit] != nil);
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+    return YES;
 }
 - (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr {
     if (![LPConfig shared].enableDoubleTapLike || gr.state != UIGestureRecognizerStateRecognized) return;
@@ -2691,6 +2695,8 @@ static void LTAttachAllWindows(void) {
                 UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:[LPInteractionProxy shared] action:@selector(handleDoubleTapLike:)];
                 dt.numberOfTapsRequired = 2;
                 dt.cancelsTouchesInView = NO;
+                dt.delaysTouchesBegan = NO;
+                dt.delaysTouchesEnded = NO;
                 dt.delegate = [LPInteractionProxy shared];
                 [w addGestureRecognizer:dt];
             }
