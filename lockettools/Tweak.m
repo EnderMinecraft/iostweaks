@@ -679,17 +679,20 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *w = LTActiveWindow();
         if (!sHiddenVolumeView) {
-            sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
-            sHiddenVolumeView.alpha = 0.01;
+            sHiddenVolumeView = [[MPVolumeView alloc] initWithFrame:CGRectMake(-1000, -1000, 100, 40)];
+            sHiddenVolumeView.alpha = 0.02;
             sHiddenVolumeView.hidden = NO;
             sHiddenVolumeView.userInteractionEnabled = NO;
-            sHiddenVolumeView.clipsToBounds = YES;
         }
         if (w && sHiddenVolumeView.superview != w) {
             [w addSubview:sHiddenVolumeView];
         }
-        // Do NOT overwrite Locket's AVAudioSession category (PlayAndRecord/Record)
+        // Do NOT overwrite Locket's AVAudioSession category (PlayAndRecord/Record);
+        // activate only when no other audio is playing so volume buttons control Media instead of Ringer.
         AVAudioSession *sess = [AVAudioSession sharedInstance];
+        if (!sess.isOtherAudioPlaying) {
+            [sess setActive:YES error:nil];
+        }
         float current = sess.outputVolume;
         if (current <= 0.01f || current >= 0.99f) {
             [self resetVolumeSliderTo:0.5f];
