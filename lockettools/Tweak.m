@@ -1859,34 +1859,7 @@ static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
     if (orig_ivSetImage) orig_ivSetImage(self, _cmd, image);
     if (!image || image.size.width < 120 || image.size.height < 120) return;
 
-    // Auto-save Locket captures from CameraViewController's capturedImageView / capturedOriginalImageView
-    if (LTPref(kPrefAutoSave, NO) && image.size.width >= 300 && image.size.height >= 300) {
-        UIViewController *camVC = sCameraVC ?: LTFindCameraVC(LTActiveWindow().rootViewController);
-        if (camVC) {
-            id capIV = LPIvarObject(camVC, "capturedImageView");
-            id origIV = LPIvarObject(camVC, "capturedOriginalImageView");
-            if (self == capIV || self == origIV) {
-                LPShowBanner([NSString stringWithFormat:@"AS setImg: %@ %.0fx%.0f",
-                              self == origIV ? @"orig" : @"cap", image.size.width, image.size.height],
-                             [UIColor colorWithWhite:0.12 alpha:0.95]);
-                NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
-                    ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
-                CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
-                NSData *jpg = UIImageJPEGRepresentation(image, q);
-                if (jpg.length) {
-                    NSUInteger sampleLen = MIN(jpg.length, (NSUInteger)64);
-                    NSData *head = [jpg subdataWithRange:NSMakeRange(0, sampleLen)];
-                    NSUInteger h = head.hash ^ jpg.length;
-                    if (h != gLastSavedHash) {
-                        gLastSavedHash = h;
-                        LTSaveDataToPhotos(jpg);
-                        LPShowBanner(@"Auto-saved photo", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
-                    }
-                }
-                return;
-            }
-        }
-    }
+
     UIView *p = self.superview;
     int depth = 0;
     while (p && depth < 12) {
@@ -1909,36 +1882,30 @@ static void hook_ivSetImage(UIImageView *self, SEL _cmd, UIImage *image) {
 }
 
 static void (*orig_viewSetHidden)(id, SEL, BOOL) = NULL;
+static NSTimeInterval gLastAutoSaveTime = 0;
 static void LTTryAutoSaveFromCameraVC(void) {
     if (!LTPref(kPrefAutoSave, NO)) return;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - gLastAutoSaveTime < 2.0) return;
     UIViewController *camVC = sCameraVC ?: LTFindCameraVC(LTActiveWindow().rootViewController);
-    if (!camVC) {
-        LPShowBanner(@"AS: camVC=nil", nil);
-        return;
-    }
+    if (!camVC) return;
     UIImageView *origIV = LPIvarObject(camVC, "capturedOriginalImageView");
     UIImageView *capIV  = LPIvarObject(camVC, "capturedImageView");
-    CGSize osz = ([origIV isKindOfClass:[UIImageView class]] && origIV.image) ? origIV.image.size : CGSizeZero;
-    CGSize csz = ([capIV isKindOfClass:[UIImageView class]] && capIV.image) ? capIV.image.size : CGSizeZero;
-    LPShowBanner([NSString stringWithFormat:@"AS iv: orig=%.0fx%.0f cap=%.0fx%.0f", osz.width, osz.height, csz.width, csz.height],
-                 [UIColor colorWithWhite:0.12 alpha:0.95]);
-    UIImage *img = (osz.width > 0) ? origIV.image : ((csz.width > 0) ? capIV.image : nil);
+    UIImage *img = ([origIV isKindOfClass:[UIImageView class]] && origIV.image) ? origIV.image :
+                   ([capIV isKindOfClass:[UIImageView class]] && capIV.image) ? capIV.image : nil;
     if (!img || img.size.width < 120 || img.size.height < 120) return;
     NSInteger qPct = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefJpegQualityPct]
         ? LTIntPref(kPrefJpegQualityPct, 100) : 100;
     CGFloat q = MAX(0.0, MIN(1.0, qPct / 100.0));
     NSData *jpg = UIImageJPEGRepresentation(img, q);
-    if (!jpg.length) { LPShowBanner(@"AS: jpg empty", nil); return; }
+    if (!jpg.length) return;
     NSUInteger sampleLen = MIN(jpg.length, (NSUInteger)64);
     NSData *head = [jpg subdataWithRange:NSMakeRange(0, sampleLen)];
     NSUInteger h = head.hash ^ jpg.length;
     if (h != gLastSavedHash) {
         gLastSavedHash = h;
-        LPShowBanner([NSString stringWithFormat:@"AS: saving %luKB q=%ld%%", (unsigned long)(jpg.length / 1024), (long)qPct],
-                     [UIColor colorWithWhite:0.12 alpha:0.95]);
+        gLastAutoSaveTime = now;
         LTSaveDataToPhotos(jpg);
-    } else {
-        LPShowBanner(@"AS: duplicate hash skipped", [UIColor colorWithWhite:0.12 alpha:0.95]);
     }
 }
 static void hook_viewSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
@@ -1947,8 +1914,6 @@ static void hook_viewSetHidden(UIView *self, SEL _cmd, BOOL hidden) {
         id sendView = LPIvarObject(sCameraVC, "sendControlsView");
         id capCont  = LPIvarObject(sCameraVC, "capturedContainer");
         if (self == sendView || self == capCont) {
-            LPShowBanner([NSString stringWithFormat:@"AS view: send=%d cont=%d", self == sendView, self == capCont],
-                         [UIColor colorWithWhite:0.12 alpha:0.95]);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 LTTryAutoSaveFromCameraVC();
             });
