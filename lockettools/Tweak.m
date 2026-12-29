@@ -1736,6 +1736,8 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
             (pickerView && !pickerView.hidden && pickerView.alpha > 0.05) ? @"Y" : @"N"];
 }
 
+static void LTSyncDoubleTapGesture(void);
+
 @interface LPInteractionProxy : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr;
@@ -1749,9 +1751,6 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     return inst;
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    if ([other isKindOfClass:[UIPinchGestureRecognizer class]] || [other isKindOfClass:[UIPanGestureRecognizer class]]) {
-        return NO;
-    }
     return YES;
 }
 - (UIView *)historyCellForView:(UIView *)v {
@@ -1777,13 +1776,11 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
     if (owner && [NSStringFromClass([owner class]) containsString:@"CameraViewController"]) {
         return NO;
     }
-    // Ignore taps directly on small buttons, text inputs, or the quick picker itself
+    // Ignore taps directly on small buttons, text inputs, or overlays
     UIView *cur = hit;
     while (cur) {
-        if ([cur isKindOfClass:[UITextView class]] || [cur isKindOfClass:[UITextField class]]) {
-            return NO;
-        }
-        if ([cur isKindOfClass:[UIControl class]]) {
+        if ([cur isKindOfClass:[UITextView class]] || [cur isKindOfClass:[UITextField class]] ||
+            [cur isKindOfClass:[UIControl class]]) {
             return NO;
         }
         NSString *cls = NSStringFromClass([cur class]);
@@ -1796,7 +1793,14 @@ static NSString *LTTriggerHeartReactionWithDiag(UIView *cellRoot, BOOL *didFireO
         }
         cur = cur.superview;
     }
-    return ([self historyCellForView:hit] != nil);
+    UIView *cellRoot = [self historyCellForView:hit];
+    if (!cellRoot) return NO;
+    // Restrict strictly to the cell's photo view hierarchy (never retryView, buttons, caption, or byline)
+    id imgBox = LPIvarObject(cellRoot, "imageContainer") ?: LPIvarObject(cellRoot, "imageViewContainer") ?: LPIvarObject(cellRoot, "imageView");
+    if ([imgBox isKindOfClass:[UIView class]]) {
+        return (hit == imgBox || [hit isDescendantOfView:(UIView *)imgBox]);
+    }
+    return YES;
 }
 - (void)handleDoubleTapLike:(UITapGestureRecognizer *)gr {
     if (![LPConfig shared].enableDoubleTapLike || gr.state != UIGestureRecognizerStateRecognized) return;
@@ -2101,9 +2105,10 @@ static void hook_collCellLayout(UICollectionViewCell *self, SEL _cmd) {
     if (cached) {
         nameMatch = cached.boolValue;
     } else {
-        nameMatch = ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
-                     [cls containsString:@"Timeline"] || [cls containsString:@"Feed"] ||
-                     [cls containsString:@"PhotoCell"]);
+        nameMatch = (![cls isEqualToString:@"_TtC7History33HistoryTimelineCollectionViewCell"] &&
+                     ([cls containsString:@"History"] || [cls containsString:@"Moment"] ||
+                      [cls containsString:@"Timeline"] || [cls containsString:@"Feed"] ||
+                      [cls containsString:@"PhotoCell"]));
         sHistClsCache[cls] = @(nameMatch);
     }
     if (nameMatch) {
@@ -2619,7 +2624,7 @@ static void LTTriggerAuth(void) {
     if ([key isEqualToString:@"LP_Force120Hz"])         { c.force120Hz = sw.isOn; return; }
     if ([key isEqualToString:@"LP_HidePopups"])         { c.hidePopupsAndTips = sw.isOn; return; }
     if ([key isEqualToString:@"LP_HidePaywall"])        { c.hidePaywallPrompts = sw.isOn; return; }
-    if ([key isEqualToString:@"LP_DoubleTapLike"])      { c.enableDoubleTapLike = sw.isOn; return; }
+    if ([key isEqualToString:@"LP_DoubleTapLike"])      { c.enableDoubleTapLike = sw.isOn; LTSyncDoubleTapGesture(); return; }
     if ([key isEqualToString:@"LP_UnmuteHistory"])      { c.historyVideoUnmutedByDefault = sw.isOn; return; }
     if ([key isEqualToString:@"LP_UploadBanner"])       { c.showUploadFailureBanner = sw.isOn; return; }
     if ([key isEqualToString:@"LP_MaskContacts"])       { c.maskProfileContacts = sw.isOn; return; }
@@ -2710,28 +2715,43 @@ static void LTAttachGesture(UIWindow *window) {
     objc_setAssociatedObject(window, kKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static void LTAttachAllWindows(void) {
+static void LTSyncDoubleTapGesture(void) {
+    BOOL enabled = [LPConfig shared].enableDoubleTapLike;
+    LPInteractionProxy *proxy = [LPInteractionProxy shared];
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            NSMutableArray<UIGestureRecognizer *> *toRemove = nil;
             BOOL hasDT = NO;
             for (UIGestureRecognizer *gr in w.gestureRecognizers) {
-                if (gr.delegate == [LPInteractionProxy shared] && [gr isKindOfClass:[UITapGestureRecognizer class]]) {
-                    hasDT = YES;
-                    break;
+                if (gr.delegate == proxy && [gr isKindOfClass:[UITapGestureRecognizer class]]) {
+                    if (!enabled) {
+                        if (!toRemove) toRemove = [NSMutableArray array];
+                        [toRemove addObject:gr];
+                    } else {
+                        hasDT = YES;
+                    }
                 }
             }
-            if (!hasDT) {
-                UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:[LPInteractionProxy shared] action:@selector(handleDoubleTapLike:)];
+            for (UIGestureRecognizer *gr in toRemove) {
+                [w removeGestureRecognizer:gr];
+            }
+            if (enabled && !hasDT) {
+                UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:proxy action:@selector(handleDoubleTapLike:)];
                 dt.numberOfTapsRequired = 2;
+                dt.numberOfTouchesRequired = 1;
                 dt.cancelsTouchesInView = NO;
                 dt.delaysTouchesBegan = NO;
                 dt.delaysTouchesEnded = NO;
-                dt.delegate = [LPInteractionProxy shared];
+                dt.delegate = proxy;
                 [w addGestureRecognizer:dt];
             }
         }
     }
+}
+
+static void LTAttachAllWindows(void) {
+    LTSyncDoubleTapGesture();
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if ([s isKindOfClass:[UIWindowScene class]]) {
             for (UIWindow *w in ((UIWindowScene *)s).windows) {
