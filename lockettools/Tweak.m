@@ -476,11 +476,13 @@ static BOOL LTFiredViewOrControl(UIView *v) {
     if (!v || v.hidden || v.alpha < 0.05) return NO;
     if ([v isKindOfClass:[UIControl class]]) {
         UIControl *c = (UIControl *)v;
-        [c sendActionsForControlEvents:UIControlEventTouchDown];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [c sendActionsForControlEvents:UIControlEventTouchUpInside];
-        });
-        return YES;
+        if (c.allTargets.count > 0) {
+            [c sendActionsForControlEvents:UIControlEventTouchDown];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+            });
+            return YES;
+        }
     }
     // Check subviews for a UIControl first
     NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:v];
@@ -488,8 +490,14 @@ static BOOL LTFiredViewOrControl(UIView *v) {
         UIView *cur = q.firstObject;
         [q removeObjectAtIndex:0];
         if (cur != v && [cur isKindOfClass:[UIControl class]] && cur.userInteractionEnabled && !cur.hidden) {
-            [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
-            return YES;
+            UIControl *sc = (UIControl *)cur;
+            if (sc.allTargets.count > 0) {
+                [sc sendActionsForControlEvents:UIControlEventTouchDown];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [sc sendActionsForControlEvents:UIControlEventTouchUpInside];
+                });
+                return YES;
+            }
         }
         // Check tap gesture recognizers via KVC _targets
         for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
@@ -687,12 +695,21 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     });
 }
 - (void)resetVolumeSliderTo:(float)target {
-    if (!sHiddenVolumeView) return;
+    if (!sHiddenVolumeView) {
+        LPShowBanner(@"VOL rst: no MPVolumeView!", nil);
+        return;
+    }
     UISlider *slider = LTFindSliderRecursively(sHiddenVolumeView);
-    if (!slider) return;
+    if (!slider) {
+        LPShowBanner(@"VOL rst: no UISlider!", nil);
+        return;
+    }
+    float before = slider.value;
     sResettingVolume = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         [slider setValue:target animated:NO];
+        LPShowBanner([NSString stringWithFormat:@"VOL rst: %.2f->%.2f (win=%d)", before, slider.value, sHiddenVolumeView.window != nil],
+                     [UIColor colorWithWhite:0.12 alpha:0.95]);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             sResettingVolume = NO;
         });
@@ -728,7 +745,12 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
                       pcb ? NSStringFromClass([pcb class]) : @"nil"], nil);
         return;
     }
-    LPShowBanner([NSString stringWithFormat:@"VOL cap hit: %@", hitSrc],
+    id cbDiag = cam ? LPIvarObject(cam, "captureButton") : nil;
+    NSUInteger tCnt = [cbDiag isKindOfClass:[UIControl class]] ? ((UIControl *)cbDiag).allTargets.count : 0;
+    NSUInteger evMask = [cbDiag isKindOfClass:[UIControl class]] ? ((UIControl *)cbDiag).allControlEvents : 0;
+    NSUInteger gCnt = [cbDiag isKindOfClass:[UIView class]] ? ((UIView *)cbDiag).gestureRecognizers.count : 0;
+    NSString *grCls = (gCnt > 0 && [cbDiag isKindOfClass:[UIView class]]) ? NSStringFromClass([((UIView *)cbDiag).gestureRecognizers.firstObject class]) : @"none";
+    LPShowBanner([NSString stringWithFormat:@"VOL cap: %@ t=%lu ev=0x%lx g=%lu(%@)", hitSrc, (unsigned long)tCnt, (unsigned long)evMask, (unsigned long)gCnt, grCls],
                  [UIColor colorWithWhite:0.12 alpha:0.95]);
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
 }
@@ -742,10 +764,11 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
     if ([dev lockForConfiguration:&err]) {
         CGFloat minZ = dev.minAvailableVideoZoomFactor;
         CGFloat maxZ = MIN(dev.maxAvailableVideoZoomFactor, 8.0);
-        CGFloat nextZ = MAX(minZ, MIN(maxZ, dev.videoZoomFactor + delta));
+        CGFloat oldZ = dev.videoZoomFactor;
+        CGFloat nextZ = MAX(minZ, MIN(maxZ, oldZ + delta));
         dev.videoZoomFactor = nextZ;
         [dev unlockForConfiguration];
-        LPShowBanner([NSString stringWithFormat:@"VOL zoom: %.2f (%.1f-%.1f)", nextZ, minZ, maxZ],
+        LPShowBanner([NSString stringWithFormat:@"VOL zoom: %.2f->%.2f (%.1f-%.1f) step=%.2f", oldZ, nextZ, minZ, maxZ, delta],
                      [UIColor colorWithWhite:0.12 alpha:0.95]);
     } else {
         LPShowBanner([NSString stringWithFormat:@"VOL zoom lock err: %@", err.localizedDescription ?: @"nil"], nil);
@@ -778,7 +801,7 @@ static AVCaptureDevice *LTFindActiveCaptureDevice(void) {
         }
     });
 
-    float baseline = (oldVol > 0.08f && oldVol < 0.92f) ? oldVol : 0.5f;
+    float baseline = 0.5f;
     sLastOutputVolume = baseline;
     [self resetVolumeSliderTo:baseline];
 }
@@ -1314,10 +1337,8 @@ static void LTSaveDataToPhotos(NSData *data) {
         [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
             [PHAssetChangeRequest creationRequestForAssetFromImage:img];
         } completionHandler:^(BOOL success, NSError * _Nullable error) {
-            if (success) {
-                LPShowBanner(@"AS: Photos saved OK!", [UIColor colorWithRed:0.15 green:0.55 blue:0.25 alpha:0.95]);
-            } else {
-                LPShowBanner([NSString stringWithFormat:@"AS fail: %@", error.localizedDescription ?: @"unknown"], nil);
+            if (!success && error) {
+                LPShowBanner([NSString stringWithFormat:@"Auto-save failed: %@", error.localizedDescription], nil);
             }
         }];
     };
