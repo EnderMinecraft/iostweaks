@@ -525,7 +525,21 @@ static BOOL LTFiredViewOrControl(UIView *v) {
                         if (target && action && [target respondsToSelector:action]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                            [target performSelector:action withObject:gr];
+                            if ([gr isKindOfClass:[UILongPressGestureRecognizer class]]) {
+                                Method sm = class_getInstanceMethod([UIGestureRecognizer class], @selector(setState:));
+                                void (*setSt)(id, SEL, UIGestureRecognizerState) = sm ? (void (*)(id, SEL, UIGestureRecognizerState))method_getImplementation(sm) : NULL;
+                                if (setSt) setSt(gr, @selector(setState:), UIGestureRecognizerStateBegan);
+                                [target performSelector:action withObject:gr];
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    if (setSt) setSt(gr, @selector(setState:), UIGestureRecognizerStateEnded);
+                                    [target performSelector:action withObject:gr];
+                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                        if (setSt) setSt(gr, @selector(setState:), UIGestureRecognizerStatePossible);
+                                    });
+                                });
+                            } else {
+                                [target performSelector:action withObject:gr];
+                            }
 #pragma clang diagnostic pop
                             return YES;
                         }
