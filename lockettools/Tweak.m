@@ -251,7 +251,7 @@ static void LTApplyOLEDToViewTree(UIView *v, BOOL enable, NSInteger depth) {
     }
 }
 static void LTApplyWindowAppearance(UIWindow *w) {
-    if (!w) return;
+    if (!LTIsNormalAppWindow(w)) return;
     if (LTPref(kPrefPureBlackOLED, NO)) {
         w.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
         if (w.windowLevel == UIWindowLevelNormal && w.isKeyWindow) {
@@ -333,6 +333,7 @@ static void LPShowBanner(NSString *message, UIColor *bgColor) {
         banner.layer.cornerRadius = 18;
         banner.clipsToBounds = YES;
         banner.numberOfLines = 2;
+        banner.userInteractionEnabled = NO;
 
         CGFloat w = MIN(win.bounds.size.width - 32, 360);
         banner.frame = CGRectMake((win.bounds.size.width - w) / 2.0, -60, w, 40);
@@ -2699,8 +2700,19 @@ static void LTTriggerAuth(void) {
 }
 @end
 
+static BOOL LTIsNormalAppWindow(UIWindow *w) {
+    if (!w) return NO;
+    if (w.windowLevel != UIWindowLevelNormal) return NO;
+    NSString *cls = NSStringFromClass([w class]);
+    if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] ||
+        [cls containsString:@"StatusBar"] || [cls containsString:@"Overlay"]) {
+        return NO;
+    }
+    return YES;
+}
+
 static void LTAttachGesture(UIWindow *window) {
-    if (!window) return;
+    if (!LTIsNormalAppWindow(window)) return;
     static const void *kKey = &kKey;
     if (objc_getAssociatedObject(window, kKey)) return;
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
@@ -2710,6 +2722,7 @@ static void LTAttachGesture(UIWindow *window) {
     lp.minimumPressDuration = 0.5;
     lp.cancelsTouchesInView = NO;
     lp.delaysTouchesBegan = NO;
+    lp.delaysTouchesEnded = NO;
     lp.delegate = [LTGestureTarget shared];
     [window addGestureRecognizer:lp];
     objc_setAssociatedObject(window, kKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2721,11 +2734,12 @@ static void LTSyncDoubleTapGesture(void) {
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            BOOL normal = LTIsNormalAppWindow(w);
             NSMutableArray<UIGestureRecognizer *> *toRemove = nil;
             BOOL hasDT = NO;
             for (UIGestureRecognizer *gr in w.gestureRecognizers) {
                 if (gr.delegate == proxy && [gr isKindOfClass:[UITapGestureRecognizer class]]) {
-                    if (!enabled) {
+                    if (!enabled || !normal) {
                         if (!toRemove) toRemove = [NSMutableArray array];
                         [toRemove addObject:gr];
                     } else {
@@ -2736,7 +2750,7 @@ static void LTSyncDoubleTapGesture(void) {
             for (UIGestureRecognizer *gr in toRemove) {
                 [w removeGestureRecognizer:gr];
             }
-            if (enabled && !hasDT) {
+            if (enabled && normal && !hasDT) {
                 UITapGestureRecognizer *dt = [[UITapGestureRecognizer alloc] initWithTarget:proxy action:@selector(handleDoubleTapLike:)];
                 dt.numberOfTapsRequired = 2;
                 dt.numberOfTouchesRequired = 1;
