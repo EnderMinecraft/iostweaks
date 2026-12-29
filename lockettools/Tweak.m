@@ -899,7 +899,13 @@ static void LTAttemptInitialBackCamFlip(AVCaptureSession *session) {
                 AVCaptureSession *checkSess = sActiveSession ?: sess;
                 if (LTSessionIsOnBackCamera(checkSess)) {
                     gBackCamOneShotDone = YES;
-                    if (LTPref(kPrefTorchHold, NO)) LTApplyTorch(YES);
+                    if (LTPref(kPrefTorchHold, NO)) {
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if (LTPref(kPrefTorchHold, NO) && LTSessionIsOnBackCamera(sActiveSession)) {
+                                LTApplyTorch(YES);
+                            }
+                        });
+                    }
                 } else if (gBackCamRetryCount < 3) {
                     LTAttemptInitialBackCamFlip(checkSess);
                 } else {
@@ -937,17 +943,6 @@ static void hook_addInput(AVCaptureSession *self, SEL _cmd, AVCaptureInput *inpu
     sActiveSession = self;
     typedef void (*Fn)(id, SEL, AVCaptureInput *);
     if (orig_addInput) ((Fn)orig_addInput)(self, _cmd, input);
-    if (LTPref(kPrefTorchHold, NO) && [input isKindOfClass:[AVCaptureDeviceInput class]]) {
-        AVCaptureDeviceInput *di = (AVCaptureDeviceInput *)input;
-        if ([di.device hasMediaType:AVMediaTypeVideo] && di.device.position == AVCaptureDevicePositionBack && di.device.hasTorch) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (LTPref(kPrefTorchHold, NO)) LTApplyTorch(YES);
-            });
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (LTPref(kPrefTorchHold, NO)) LTApplyTorch(YES);
-            });
-        }
-    }
 }
 
 static IMP orig_startRunning = NULL;
@@ -956,9 +951,11 @@ static void hook_startRunning(AVCaptureSession *self, SEL _cmd) {
     typedef void (*Fn)(id, SEL);
     ((Fn)orig_startRunning)(self, _cmd);
     LTAttemptInitialBackCamFlip(self);
-    if (LTPref(kPrefTorchHold, NO)) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            LTApplyTorch(YES);
+    if (LTPref(kPrefTorchHold, NO) && (!LTPref(kPrefBackCam, NO) || gBackCamOneShotDone)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (LTPref(kPrefTorchHold, NO) && LTSessionIsOnBackCamera(sActiveSession)) {
+                LTApplyTorch(YES);
+            }
         });
     }
 }
