@@ -250,6 +250,17 @@ static void LTApplyOLEDToViewTree(UIView *v, BOOL enable, NSInteger depth) {
         LTApplyOLEDToViewTree(sub, enable, depth + 1);
     }
 }
+static BOOL LTIsNormalAppWindow(UIWindow *w) {
+    if (!w) return NO;
+    if (w.windowLevel != UIWindowLevelNormal) return NO;
+    NSString *cls = NSStringFromClass([w class]);
+    if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] ||
+        [cls containsString:@"StatusBar"] || [cls containsString:@"Overlay"]) {
+        return NO;
+    }
+    return YES;
+}
+
 static void LTApplyWindowAppearance(UIWindow *w) {
     if (!LTIsNormalAppWindow(w)) return;
     if (LTPref(kPrefPureBlackOLED, NO)) {
@@ -2699,17 +2710,6 @@ static void LTTriggerAuth(void) {
     [top presentViewController:nav animated:YES completion:nil];
 }
 @end
-
-static BOOL LTIsNormalAppWindow(UIWindow *w) {
-    if (!w) return NO;
-    if (w.windowLevel != UIWindowLevelNormal) return NO;
-    NSString *cls = NSStringFromClass([w class]);
-    if ([cls containsString:@"Keyboard"] || [cls containsString:@"TextEffects"] ||
-        [cls containsString:@"StatusBar"] || [cls containsString:@"Overlay"]) {
-        return NO;
-    }
-    return YES;
-}
 
 static void LTAttachGesture(UIWindow *window) {
     if (!LTIsNormalAppWindow(window)) return;
